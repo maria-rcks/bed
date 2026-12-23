@@ -1,0 +1,412 @@
+/// `sed`: answers the calls it has proven equal to the original and becomes the original for the
+/// rest. This file parses the options and picks the whole-buffer plan or the instruction loop.
+namespace sed
+
+/// The one release fact: `--version` reads it.
+pub const VERSION_TRIPLE: str = "0.1.0";
+
+/// The `--version` line, derived from [[VERSION_TRIPLE]].
+pub const VERSION: str = "bsed ${VERSION_TRIPLE}";
+
+pub const HELP_TEXT: str = "usage: bsed [OPTION]... [SCRIPT] [FILE]...\nInterpret a script of editing commands for each FILE.\n\n  -n, --quiet, --silent           suppress automatic printing of pattern space\n  -e SCRIPT, --expression=SCRIPT  add SCRIPT to the program\n  -f FILE, --file=FILE            add the script read from FILE to the program\n  -E, -r, --regexp-extended       use extended regular expressions\n  -i[SUFFIX], --in-place[=SUFFIX]  edit files in place, backing up with SUFFIX\n  -s, --separate                  treat each FILE as a separate stream\n  -z, --null-data                 separate lines with NUL bytes\n  -u, --unbuffered                flush output after every line\n  -l N, --line-length=N           wrap the l command at N characters (default 70)\n      --posix                     disable GNU extensions\n      --help                      show this help and exit\n      --version                   show the version and exit\n\nIf no -e or -f is given, the first operand is the script. With no FILE, or\nwhen FILE is -, read standard input.\n"
+
+/// Copies a byte view into a fresh `Bytes` owner.
+priv fn bytes_own(v: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(v.len)
+    out.push_bytes(v)
+    out
+}
+
+/// Decodes a raw argument or option value as UTF-8 text.
+priv fn bytes_to_str(v: [u8]) -> str fails { SedError } {
+    try { std.bytes.to_str(v)? } catch {
+        std.Malformed { .. } => fail make_error("invalid UTF-8 byte sequence in argument"),
+    }
+}
+
+/// Parses a whole unsigned decimal option value as a `u64` (`-l N` / `--line-length=N`),
+/// rejecting empty strings, signs, whitespace, trailing junk, and `u64` overflow with exit code 2.
+priv fn parse_count(v: [u8]) -> u64 fails { SedError } {
+    if v.len == 0u64 {
+        fail make_error("invalid line-length argument: ''")
+    }
+    let n: u64 = 0u64
+    for i in 0..v.len {
+        let b: u8 = v[i]
+        if b < '0' || b > '9' {
+            let shown: str = std.text.from_utf8_lossy(v)
+            fail make_error("invalid line-length argument: '$shown'")
+        }
+        let d: u64 = (b - '0').to_u64()
+        if n > (std.u64.MAX - d) / 10u64 {
+            let shown: str = std.text.from_utf8_lossy(v)
+            fail make_error("line-length argument out of range: '$shown'")
+        }
+        n = n * 10u64 + d
+    }
+    n
+}
+
+/// The index after a `--long` option that takes its value from the following argument.
+priv fn require_next_long(len: u64, i: u64, opt: str) -> u64 fails { SedError } {
+    if i + 1u64 >= len { fail make_error("option '$opt' requires an argument") }
+    i + 2u64
+}
+
+/// The index after a `-x` short option that takes its value from the following argument.
+priv fn require_next_short(len: u64, i: u64, flag: u8) -> u64 fails { SedError } {
+    if i + 1u64 >= len {
+        let ch: str = par_byte_str(flag)
+        fail make_error("option requires an argument -- '$ch'")
+    }
+    i + 2u64
+}
+
+/// Parses one `--long` option at `i` into `cfg`, returning the next argument index.
+priv fn parse_long_option(raw_args: Vec<std.bytes.Bytes>, mut cfg: CliConfig, i: u64) -> u64 fails { SedError } {
+    let v: [u8] = raw_args[i].view_of()
+    let next: u64 = i + 1u64
+    if std.bytes.eq(v, b"--quiet") || std.bytes.eq(v, b"--silent") {
+        cfg.quiet = true
+    } else if std.bytes.eq(v, b"--regexp-extended") {
+        cfg.dialect = .Ere
+    } else if std.bytes.eq(v, b"--separate") {
+        cfg.mode = .Separate
+    } else if std.bytes.eq(v, b"--null-data") {
+        cfg.sep = .Nul
+    } else if std.bytes.eq(v, b"--unbuffered") {
+        cfg.buffering = .Unbuffered
+    } else if std.bytes.eq(v, b"--posix") {
+        cfg.posix = true
+    } else if std.bytes.eq(v, b"--in-place") {
+        cfg.mode = .Separate
+        cfg.in_place = .Some("")
+    } else if std.bytes.starts_with(v, b"--in-place=") {
+        cfg.mode = .Separate
+        cfg.in_place = .Some(bytes_to_str(v[11u64..v.len])?)
+    } else if std.bytes.eq(v, b"--expression") {
+        next = require_next_long(raw_args.len(), i, "--expression")?
+        cfg.scripts.push(ScriptSource.Expr { text: raw_args[i + 1u64].clone() })
+    } else if std.bytes.starts_with(v, b"--expression=") {
+        cfg.scripts.push(ScriptSource.Expr { text: bytes_own(v[13u64..v.len]) })
+    } else if std.bytes.eq(v, b"--file") {
+        next = require_next_long(raw_args.len(), i, "--file")?
+        cfg.scripts.push(ScriptSource.File { path: bytes_to_str(raw_args[i + 1u64].view_of())? })
+    } else if std.bytes.starts_with(v, b"--file=") {
+        cfg.scripts.push(ScriptSource.File { path: bytes_to_str(v[7u64..v.len])? })
+    } else if std.bytes.eq(v, b"--line-length") {
+        next = require_next_long(raw_args.len(), i, "--line-length")?
+        cfg.line_wrap = parse_count(raw_args[i + 1u64].view_of())?
+    } else if std.bytes.starts_with(v, b"--line-length=") {
+        cfg.line_wrap = parse_count(v[14u64..v.len])?
+    } else {
+        let shown: str = std.text.from_utf8_lossy(v)
+        fail make_error("unrecognized option '$shown'")
+    }
+    next
+}
+
+/// Parses one bundled `-abc` option argument at `i` into `cfg`, returning the next argument index.
+/// `-e`, `-f`, `-i` and `-l` take the rest of the bundle as their value, or the next argument.
+priv fn parse_short_bundle(raw_args: Vec<std.bytes.Bytes>, mut cfg: CliConfig, i: u64) -> u64 fails { SedError } {
+    let v: [u8] = raw_args[i].view_of()
+    let next: u64 = i + 1u64
+    let j: u64 = 1u64
+    loop {
+        if j >= v.len { break }
+        let flag: u8 = v[j]
+        if flag == 'n' {
+            cfg.quiet = true
+            j += 1u64
+        } else if flag == 'E' || flag == 'r' {
+            cfg.dialect = .Ere
+            j += 1u64
+        } else if flag == 's' {
+            cfg.mode = .Separate
+            j += 1u64
+        } else if flag == 'z' {
+            cfg.sep = .Nul
+            j += 1u64
+        } else if flag == 'u' {
+            cfg.buffering = .Unbuffered
+            j += 1u64
+        } else if flag == 'e' {
+            if j + 1u64 < v.len {
+                cfg.scripts.push(ScriptSource.Expr { text: bytes_own(v[j + 1u64..v.len]) })
+            } else {
+                next = require_next_short(raw_args.len(), i, 'e')?
+                cfg.scripts.push(ScriptSource.Expr { text: raw_args[i + 1u64].clone() })
+            }
+            break
+        } else if flag == 'f' {
+            if j + 1u64 < v.len {
+                cfg.scripts.push(ScriptSource.File { path: bytes_to_str(v[j + 1u64..v.len])? })
+            } else {
+                next = require_next_short(raw_args.len(), i, 'f')?
+                cfg.scripts.push(ScriptSource.File { path: bytes_to_str(raw_args[i + 1u64].view_of())? })
+            }
+            break
+        } else if flag == 'i' {
+            cfg.mode = .Separate
+            if j + 1u64 < v.len {
+                cfg.in_place = .Some(bytes_to_str(v[j + 1u64..v.len])?)
+            } else {
+                cfg.in_place = .Some("")
+            }
+            break
+        } else if flag == 'l' {
+            if j + 1u64 < v.len {
+                cfg.line_wrap = parse_count(v[j + 1u64..v.len])?
+            } else {
+                next = require_next_short(raw_args.len(), i, 'l')?
+                cfg.line_wrap = parse_count(raw_args[i + 1u64].view_of())?
+            }
+            break
+        } else {
+            let ch: str = par_byte_str(flag)
+            fail make_error("invalid option -- '$ch'")
+        }
+    }
+    next
+}
+
+/// Parses raw OS arguments with getopt's rules: `--` ends the options, a lone `-` is an operand,
+/// bundles chain (`-ne 's/a/b/'`), and `-i` never takes a separate argument as its suffix.
+/// `POSIXLY_CORRECT` in the environment forces `--posix` alongside an explicit `--posix`.
+priv fn parse_cli_raw(raw_args: Vec<std.bytes.Bytes>, env_posix: bool) -> CliOutcome fails { SedError } {
+    let cfg: CliConfig = CliConfig {}
+    let operands: Vec<std.bytes.Bytes> = []
+    let end_opts: bool = false
+    let i: u64 = 0u64
+    while i < raw_args.len() {
+        let v: [u8] = raw_args[i].view_of()
+        if end_opts || v.len == 0u64 || std.bytes.eq(v, b"-") {
+            operands.push(raw_args[i].clone())
+            if env_posix { end_opts = true }
+            i += 1u64
+        } else if std.bytes.eq(v, b"--") {
+            end_opts = true
+            i += 1u64
+        } else if std.bytes.eq(v, b"--help") {
+            return CliOutcome { kind: .Help, cfg }
+        } else if std.bytes.eq(v, b"--version") {
+            return CliOutcome { kind: .Version, cfg }
+        } else if v[0u64] != '-' {
+            operands.push(raw_args[i].clone())
+            if env_posix { end_opts = true }
+            i += 1u64
+        } else if v[1u64] == '-' {
+            i = parse_long_option(raw_args, mut cfg, i)?
+        } else {
+            i = parse_short_bundle(raw_args, mut cfg, i)?
+        }
+    }
+    if cfg.scripts.len() == 0u64 {
+        if operands.len() == 0u64 { fail make_error("no script specified") }
+        cfg.scripts.push(ScriptSource.Expr { text: operands[0u64].clone() })
+        for k in 1..operands.len() {
+            cfg.files.push(bytes_to_str(operands[k].view_of())?)
+        }
+    } else {
+        for k in 0..operands.len() {
+            cfg.files.push(bytes_to_str(operands[k].view_of())?)
+        }
+    }
+    if cfg.in_place is .Some(_) {
+        if cfg.files.len() == 0u64 { fail make_error("no input files") }
+        for k in 0..cfg.files.len() {
+            if cfg.files[k] == "-" { fail make_error("cannot use -i with standard input") }
+        }
+    }
+    if env_posix { cfg.posix = true }
+    CliOutcome { kind: .Run, cfg }
+}
+
+/// The script text of one `-f` source, read whole from a file via `std.sys.Fs` or stdin for `-`.
+priv fn read_script_source(path: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    if path == "-" {
+        return try {
+            std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail make_error_code("couldn't read standard input: ${original.words_for(kind)}", 4u8),
+        }
+    }
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    try {
+        std.sys.Fs.read_into(path, mut data)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail make_error_code("couldn't open file $path: ${original.words_for(kind)}", 4u8),
+    }
+    data
+}
+
+/// Joins every `-e` and `-f` source in command-line order into one script. Each expression ends
+/// with a newline (an empty `-e ''` still occupies a line, so a following `#n` stays on line 2),
+/// and a file's text gets a closing newline only when it needs one.
+priv fn load_script_bytes(sources: Vec<ScriptSource>) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let total: u64 = sources.len()
+    for idx in 0..total {
+        let more: bool = idx + 1u64 < total
+        match sources[idx] {
+            .Expr { text } => {
+                out.push_bytes(text.view_of())
+                if more { out.push_byte('\n') }
+            },
+            .File { path } => {
+                let data: std.bytes.Bytes = read_script_source(path)?
+                if data.len() > 0u64 {
+                    out.push_bytes(data.view_of())
+                    if more && data.byte(data.len() - 1u64) != '\n' { out.push_byte('\n') }
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Runs the parsed program over `files` on one output writer: the fast whole-buffer plan when it
+/// applies, the instruction VM otherwise (using the caller's shared `w` table when provided).
+priv fn run_single_stream_with(prog: Program, cfg: CliConfig, files: [str], mut out: OutWriter, mut wfiles: WriteFileTable, mut shared: VmSharedState) -> StreamResult needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
+    match run_fast_plan(prog, cfg, files, mut out)? {
+        .Some(res) => {
+            let _ = out.flush()?
+            res
+        },
+        .None => {
+            let res: StreamResult = run_vm_with(prog, cfg, files, mut out, mut wfiles, mut shared)?
+            let _ = out.flush()?
+            res
+        },
+    }
+}
+
+/// Runs the parsed program over `files` on one output writer with its own `w` file table.
+priv fn run_single_stream(prog: Program, cfg: CliConfig, files: [str], mut out: OutWriter) -> StreamResult needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
+    match run_fast_plan(prog, cfg, files, mut out)? {
+        .Some(res) => {
+            let _ = out.flush()?
+            res
+        },
+        .None => {
+            let res: StreamResult = run_vm(prog, cfg, files, mut out)?
+            let _ = out.flush()?
+            res
+        },
+    }
+}
+
+/// Real host layer for [[SedHost]]: byte-exact standard error through `std.sys.Stdio` and POSIX
+/// `fchmod` on real OS descriptors (`std.sys.Fs.native_fd`).
+pub layer SystemSedHost: SedHost needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    fn write_err(bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len == 0u64 { return }
+        std.sys.Stdio.write_err_bytes(bytes)?
+    }
+    fn chmod_temp(fd: std.os.Fd, mode: u32) {
+        if !std.os.windows() {
+            if std.sys.Fs.native_fd(fd) is .Some(_) {
+                let _chmod_ok: bool = try { std.os.fchmod(fd.borrow().raw_fd(), mode)?; true } catch { std.os.Errno { .. } => false }
+            }
+        }
+    }
+}
+
+/// A call this program answers: its options and its parsed script.
+priv struct Covered {
+    priv cfg: CliConfig,
+    priv prog: Program,
+}
+
+/// The parsed call when this program answers it, or `.None` for the original. Reads no input and
+/// writes nothing, so the original can still start from scratch.
+priv fn plan_call(args: Vec<std.bytes.Bytes>) -> Option<Covered> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, original.HostSys } {
+    if !(std.os.target() is .Linux) { return .None }
+    if std.sys.Env.var("POSIXLY_CORRECT") is .Some(_) { return .None }
+    let mode: CharMode = char_mode()
+    if mode is .Unknown || !original.fd_open(1i32) { return .None }
+    let parsed: Option<Covered> = try {
+        let outcome: CliOutcome = parse_cli_raw(args, false)?
+        if !(outcome.kind is .Run) { return .None }
+        let CliOutcome { cfg, .. } = move outcome
+        if !options_covered(cfg) { return .None }
+        cfg.utf8 = mode is .Utf8
+        cfg.plain_order = plain_order()
+        let written: std.bytes.Bytes = load_script_bytes(cfg.scripts)?
+        let script: std.bytes.Bytes = plain_escapes(written.view_of())
+        let prog: Program = parse_program(script.view_of(), cfg)?
+        // In `a\x09b` the backslash belongs to the command, not to an escape.
+        if script.len() != written.len() && adds_text(prog) { return .None }
+        .Some(Covered { cfg: move cfg, prog: move prog })
+    } catch { SedError { .. } => .None }
+    let .Some(call) = move parsed else { return .None }
+    call.prog.guard = guard_for(call.prog, call.cfg, mode)
+    // Nobody could go on half way then, so the whole input is looked at before the first byte goes out.
+    if !(call.prog.guard is .None) && !original.is_there("sed", "BLOOD_SED_ORIGINAL") { call.prog.guard = .None }
+    if !commands_covered(call.prog) || !inputs_covered(call.prog, call.cfg, mode) || !edits_covered(call.prog, call.cfg) { return .None }
+    // Only the instruction loop knows how much input a `q` leaves behind.
+    if has_quit(call.prog) { call.prog.fast_plan = .None };
+    .Some(move call)
+}
+
+/// Runs a covered call and answers its exit status.
+priv fn run_call(move call: Covered) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, SedHost, std.os.Libc, original.HostSys } {
+    if call.cfg.in_place is .Some(suffix) {
+        return try { edit_all(call.prog, call.cfg, suffix)? } catch { e => complain(e) }
+    }
+    if !(call.prog.guard is .None) && call.cfg.files.len() == 1u64 && call.cfg.files[0] != "-" {
+        // The original may have to go on in this very file, so it is opened once, as standard input.
+        if !original.open_as_stdin(call.cfg.files[0]) { return original.run("sed", "BLOOD_SED_ORIGINAL", std.os.args_bytes()) }
+        call.cfg.input_name = call.cfg.files[0].clone()
+        call.cfg.files = []
+    }
+    let out: OutWriter = OutWriter.stdout(call.cfg.buffering)
+    let seekable: bool = try { let _ = original.HostSys.lseek(1i32, 0i64, 1i32)?; true } catch { std.os.Errno { .. } => false }
+    out.pace = if seekable { .Bulk } else if original.HostSys.isatty(1i32) == 1i32 { .Terminal } else { .Blocks }
+    let res: Result<StreamResult, SedError> = try {
+        .Ok(run_single_stream(call.prog, call.cfg, call.cfg.files.view_of(), mut out)?)
+    } catch { e => .Err(e) }
+    let left: Option<Remainder> = std.mem.replace(mut out.left, Option<Remainder>.None)
+    if res is .Err(e) {
+        if e.reading {
+            // GNU says so first; what it still held comes out as it ends.
+            let code: u8 = complain(e)
+            let _ = try out.flush()
+            out.close_quiet()
+            return code
+        }
+    }
+    out.close_quiet()
+    if res is .Ok(_) { if move left is .Some(rest) { return finish_with_original(call.cfg, move rest) } }
+    match res {
+        .Ok(sr) => {
+            if sr.unread > 0u64 {
+                // A pipe can't take bytes back, and GNU sed doesn't mind either.
+                let _ = try original.HostSys.lseek(0i32, 0i64 - sr.unread.to_i64(), 1i32)
+            }
+            sr.code
+        },
+        .Err(e) => complain(e),
+    }
+}
+
+/// Prints an error the way GNU sed does and answers its exit status.
+priv fn complain(e: SedError) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    if e.msg.len() == 0u64 { return e.code }
+    let line: std.bytes.Bytes = original.called_as("sed")
+    line.push_str(": ${e.msg}\n")
+    let _ = try std.sys.Stdio.write_err_bytes(line.view_of())
+    e.code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, original.HostSys } {
+        original.HostSys.when_empty(b"sed: memory exhausted\n\x00", 1i32)
+        let args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+        if original.switched_off() { return original.run("sed", "BLOOD_SED_ORIGINAL", args) }
+        match move plan_call(args) {
+            .Some(call) => provide { SystemSedHost } { run_call(move call) },
+            .None => original.run("sed", "BLOOD_SED_ORIGINAL", args),
+        }
+    }
+}

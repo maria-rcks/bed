@@ -1,0 +1,67 @@
+"""How output flows: old beside new. sed_flow.py OLD NEW
+Checks what has come out of a live pipe at a given moment, and how often a reader that leaves
+early ends sed with SIGPIPE. Both programs are started under the name `sed`."""
+import os, subprocess, sys, time, concurrent.futures as cf
+
+OLD, NEW = sys.argv[1:3]
+ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
+
+def start(binary, args, **kw):
+    return subprocess.Popen(["sed", *args], executable=binary, env=ENV, **kw)
+
+def seen_while_open(binary, args, pieces):
+    """Bytes that came out after each piece went in, with the input still open."""
+    p = start(binary, args, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    os.set_blocking(p.stdout.fileno(), False)
+    got, trail = b"", []
+    for piece in pieces:
+        p.stdin.write(piece); p.stdin.flush(); time.sleep(0.05)
+        try: got += os.read(p.stdout.fileno(), 1 << 20)
+        except BlockingIOError: pass
+        trail.append(len(got))
+    os.set_blocking(p.stdout.fileno(), True)
+    rest = p.communicate()[0]
+    return trail, got + rest, p.returncode
+
+lines = b"".join(b"%d some text here\n" % i for i in range(4000))
+def cut(n): return [lines[i:i + n] for i in range(0, min(len(lines), n * 14), n)]
+exact = [b"x" * 4095 + b"\n", b"y" * 4095 + b"\n", b"z\n", b"q" * 9000 + b"\n", b"last"]
+bad = 0
+cases = [(a, p) for a in (["s/1/x/"], ["s/a/b/"], ["-n", "p"], [""], ["-n", "2,900p"], ["/9/d"], ["y/a/b/"], ["-n", "/1/{s/t/T/;p}"], ["$!N;s/\\n/,/"], ["G"], ["-n", "3p"])
+         for p in (cut(1000), cut(4096), cut(300), cut(9000), exact)]
+def flow(c): return c, seen_while_open(OLD, *c), seen_while_open(NEW, *c)
+with cf.ThreadPoolExecutor(12) as pool:
+    for (args, pieces), a, b in pool.map(flow, cases):
+        if a != b:
+            bad += 1; print("DIFF", args, len(pieces[0]), "old", a[0], a[2], "new", b[0], b[2])
+print("flow cases", len(cases), "different", bad)
+
+def left_in_pipe(binary, args, data):
+    """What the next reader of the same full pipe finds after sed stopped early."""
+    r, w = os.pipe(); os.write(w, data); os.close(w)
+    p = start(binary, args, stdin=r, stdout=subprocess.PIPE); out = p.communicate()[0]
+    rest = b""
+    while piece := os.read(r, 1 << 16): rest += piece
+    os.close(r)
+    return out, p.returncode, rest
+stops = [["1q"], ["5q"], ["$q"], ["2,3p;400q"], ["-n", "$p;300q"], ["N;N;q"], ["-s", "7q"], ["n;n;n;q3"], ["$!N;200q"], ["-n", "/99/{p;q}"], ["100Q"], ["-s", "$!d;q"], ["-n", "$=;170Q2"], ["240q"], ["241q"]]
+n = 0
+for args in stops:
+    for data in (lines[:50000], b"x" * 4095 + b"\n" + lines[:9000], b"a\nb\n", b"", b"one", b"x" * 9000 + b"\ny\nz"):
+        n += 1; a, b = left_in_pipe(OLD, args, data), left_in_pipe(NEW, args, data)
+        if a != b: bad += 1; print("LEFT", args, len(data), "old", a[1], len(a[0]), len(a[2]), "new", b[1], len(b[0]), len(b[2]))
+print("early stops", n)
+
+def left_early(binary, args, size, rounds=150):
+    n = 0
+    for _ in range(rounds):
+        p = start(binary, args, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        h = subprocess.Popen(["head", "-1"], stdin=p.stdout, stdout=subprocess.DEVNULL); p.stdout.close()
+        try: p.stdin.write(lines[:size]); p.stdin.close()
+        except BrokenPipeError: pass
+        h.wait(); n += p.wait() == -13
+    return n
+for args in (["s/1/x/"], ["-n", "p"]):
+    for size in (3000, 7000, 20000, 60000):
+        print("SIGPIPE of 150", args, size, "old", left_early(OLD, args, size), "new", left_early(NEW, args, size))
+sys.exit(bad > 0)

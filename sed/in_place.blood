@@ -1,0 +1,152 @@
+/// `sed -i`: the same steps as GNU sed 4.9. The new text goes to `sedXXXXXX` beside the file; when
+/// it is complete, the file's owner and mode are copied, and one `rename` puts it in place. Until
+/// that rename the original file is untouched, whatever stops the process.
+namespace sed
+
+/// Edits run here. Set this to false to send every `-i` to the original.
+priv const EDITS_ALLOWED: bool = true
+
+/// Whether every file is one whose replacement needs nothing but its owner and mode. A link, a
+/// special file, extended attributes, set-id bits, someone else's file, or a file named twice all
+/// go to the original. So does a file in a folder with extended attributes: a default access list
+/// there would give its users access to the new file, and only the original takes that away again.
+priv fn edits_covered(prog: Program, cfg: CliConfig) -> bool needs { std.sys.Fs, original.HostSys } {
+    let .Some(suffix) = cfg.in_place else { return true }
+    if !EDITS_ALLOWED { return false }
+    if cfg.files.len() == 0u64 || suffix.contains("*") || suffix.contains("/") { return false }
+    if cfg.files.len() > 1u64 && carries_over(prog) { return false }
+    // Security labels are the original's business.
+    if (std.sys.Fs.exists("/sys/fs/selinux/enforce") ?? true) { return false }
+    let user: u32 = original.HostSys.geteuid()
+    let seen: Vec<original.FileFacts> = []
+    let last_folder: str = ""
+    for path in cfg.files {
+        if path == "-" || path.len() == 0u64 { return false }
+        let facts: original.FileFacts = try { original.facts_of_path(path)? } catch { std.os.Errno { .. } => return false }
+        if (facts.mode & 0o170000u32) != 0o100000u32 || (facts.mode & 0o7000u32) != 0u32 || facts.uid != user { return false }
+        for other in seen { if other.dev == facts.dev && other.inode == facts.inode { return false } }
+        // Its owner may read it, or the original says what's wrong.
+        if user != 0u32 && (facts.mode & 0o400u32) == 0u32 { return false }
+        if original.has_xattrs(path) { return false }
+        let folder: str = folder_of(path)
+        if folder != last_folder {
+            if original.has_xattrs(folder) { return false }
+            last_folder = folder
+        }
+        seen.push(facts)
+    }
+    true
+}
+
+/// The folder `path` is in, with its last slash, or `./`.
+priv fn folder_of(path: str) -> str {
+    let raw: [u8] = path
+    let cut: u64 = raw.len
+    while cut > 0u64 && raw[cut - 1u64] != '/' { cut -= 1u64 }
+    if cut == 0u64 { "./" } else { std.text.from_utf8_lossy(raw[0u64..cut]) }
+}
+
+/// Whether one file's run could affect the next: the hold space, or `//` for the last pattern.
+priv fn carries_over(prog: Program) -> bool {
+    for s in prog.substs { if s.re is .None { return true } }
+    for ins in prog.instrs {
+        if ins.op is .HoldCopy | .HoldAppend | .GetCopy | .GetAppend | .Exchange { return true }
+        match ins.addr.spec {
+            .One { addr } => if addr is .Regex { re: .None } { return true },
+            .Range { a1, a2, .. } => if a1 is .Regex { re: .None } || a2 is .Regex { re: .None } { return true },
+            .Any => (),
+        }
+    }
+    false
+}
+
+priv fn errno_text(code: i32) -> str { original.words_of(code) }
+
+/// The new file beside `path`, as GNU names it, and its descriptor.
+priv fn temp_beside(path: str) -> (str, i32) needs { original.HostSys } fails { SedError } {
+    let raw: [u8] = path
+    let cut: u64 = raw.len
+    while cut > 0u64 && raw[cut - 1u64] != '/' { cut -= 1u64 }
+    let template: std.bytes.Bytes = std.bytes.Bytes.new()
+    if cut == 0u64 { template.push_str("./") } else { template.push_bytes(raw[0u64..cut]) }
+    template.push_str("sedXXXXXX")
+    template.push_byte(0u8)
+    let len: u64 = template.len()
+    let made: Result<i32, i32> = try { .Ok(original.HostSys.mkostemp(mut template.slice_mut(0u64, len), 0i32)?) } catch { std.os.Errno { code } => .Err(code) }
+    let name: str = std.text.from_utf8_lossy(template.view_range(0u64, len - 1u64))
+    match made {
+        .Ok(fd) => {
+            // Should memory run out, it goes away with us.
+            original.HostSys.half_made(template.view_of());
+            (name, fd)
+        },
+        .Err(code) => fail make_error_code("couldn't open temporary file $name: ${errno_text(code)}", 4u8),
+    }
+}
+
+/// Edits one file. `.quit` in the answer means the script ended the whole run.
+priv fn edit_file(prog: Program, cfg: CliConfig, path: str, suffix: str) -> StreamResult needs { std.sys.Fs, std.sys.Stdio, SedHost, std.os.Libc, original.HostSys } fails { SedError } {
+    let facts: original.FileFacts = try { original.facts_of_path(path)? } catch {
+        std.os.Errno { code } => fail make_error_code("can't read $path: ${errno_text(code)}", 4u8),
+    }
+    // GNU has the file open before it makes the new one, which decides what fails first when
+    // descriptors run out.
+    let held: std.os.Fd = try { std.sys.Fs.open(path, .Read)? } catch {
+        std.sys.IoError { kind, .. } => fail make_error_code("can't read $path: ${original.words_for(kind)}", 4u8),
+    }
+    let made: Result<(str, i32), SedError> = try { .Ok(temp_beside(path)?) } catch { e => .Err(e) }
+    std.sys.Fs.close_quiet(move held)
+    let (temp, raw): (str, i32) = match made { .Ok(t) => t, .Err(e) => fail e }
+    let done: Result<StreamResult, SedError> = try {
+        let out: OutWriter = OutWriter.for_fd(std.os.from_raw(raw), .Buffered)
+        out.name = temp.clone()
+        let ran: Result<StreamResult, SedError> = try {
+            let one: [str; 1] = [path.clone()]
+            let res: StreamResult = run_single_stream(prog, cfg, one, mut out)?
+            // Its message is already out.
+            if res.had_io_error { fail make_error_code("", 4u8) }
+            let _ = out.flush()?
+            // As GNU: the owner may be refused, the mode is what counts.
+            let _ = try original.HostSys.fchown(raw, facts.uid, facts.gid)
+            try { let _ = original.HostSys.fchmod(raw, facts.mode & 0o777u32)? } catch {
+                std.os.Errno { code } => fail make_error_code("preserving permissions for $temp: ${errno_text(code)}", 4u8),
+            };
+            .Ok(res)
+        } catch { e => .Err(e) }
+        match ran {
+            .Ok(res) => {
+                out.close()?
+                if suffix.len() > 0u64 { move_over(path, "$path$suffix")? }
+                move_over(temp, path)?;
+                .Ok(res)
+            },
+            .Err(e) => {
+                out.close_quiet()
+                fail e
+            },
+        }
+    } catch { e => .Err(e) }
+    original.HostSys.half_made(b"\x00")
+    match done {
+        .Ok(res) => res,
+        .Err(e) => {
+            let _ = try original.remove(temp)
+            fail e
+        },
+    }
+}
+
+priv fn move_over(from: str, to: str) needs { original.HostSys } fails { SedError } {
+    try { original.rename(from, to)? } catch {
+        std.os.Errno { code } => fail make_error_code("cannot rename $from: ${errno_text(code)}", 4u8),
+    }
+}
+
+/// Edits every file in turn and answers the exit status.
+priv fn edit_all(prog: Program, cfg: CliConfig, suffix: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, SedHost, std.os.Libc, original.HostSys } fails { SedError } {
+    for path in cfg.files {
+        let res: StreamResult = edit_file(prog, cfg, path, suffix)?
+        if res.quit { return res.code }
+    }
+    0u8
+}

@@ -1,0 +1,84 @@
+/// Going over to the original in the middle of the input. Some patterns are only certain on lines of
+/// plain text: `\w` where every byte is ASCII, `.` where every character is well formed. When each
+/// line stands alone, this program does all lines up to the first odd one, and the original gets
+/// the rest. Nobody can see where one ended and the other began.
+namespace sed
+
+/// Which lines this program is certain about.
+@derive(Eq, Copy)
+pub enum Guard {
+    /// All of them, or the inputs were looked through before the start.
+    None,
+    /// Lines of ASCII.
+    Ascii,
+    /// Lines of ASCII without a NUL, where GNU stops changing case.
+    AsciiText,
+    /// Lines without the malformed characters GNU's two engines disagree on.
+    WellFormed,
+}
+
+/// Input the original still has to do.
+pub struct Remainder {
+    /// What was already read of it.
+    taken: std.bytes.Bytes,
+    /// Whether the source may have more than that.
+    more: bool,
+}
+
+/// The start of the first line in `data` that `guard` doesn't cover, or `data.len`.
+priv fn guard_reach(guard: Guard, data: [u8], sep: u8) -> u64 {
+    if guard is .None { return data.len }
+    let odd: u64 = std.bytes.find_non_ascii(data, 0u64, data.len)
+    if odd < data.len && guard is .WellFormed { odd = find_lax_char(data, odd) }
+    if guard is .AsciiText && sep != 0u8 { odd = std.num.min(odd, std.bytes.find_byte(data, 0u64, data.len, 0u8)) }
+    if odd >= data.len { data.len } else { fast_rfind_sep_after(data, 0u64, odd, sep) }
+}
+
+/// Whether the script does the same with a line whatever came before it: no line numbers, ranges,
+/// hold space, or commands that take a second line.
+priv fn lines_stand_alone(prog: Program) -> bool {
+    for ins in prog.instrs {
+        match ins.addr.spec {
+            .Any | .One { addr: .Regex { .. } } | .One { addr: .Last } => (),
+            _ => return false,
+        }
+        match ins.op {
+            .JumpIfNo { .. } | .Subst { .. } | .Translit { .. } | .Delete | .Print | .Append { .. } | .Insert { .. } | .Change { .. }
+                | .Branch { .. } | .TestBranch { .. } | .TestFailBranch { .. } | .Nop => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Lets the original do the rest of the input and answers its exit status. Everything this program
+/// printed is already out. Where nothing can go wrong with the rest any more, the process becomes the
+/// original: it is in a file, or all of it has been read. An open pipe is fed to it as a child.
+priv fn finish_with_original(cfg: CliConfig, move rest: Remainder) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, original.HostSys } {
+    let args: Vec<std.bytes.Bytes> = []
+    if cfg.quiet { args.push(bytes_own(b"-n")) }
+    if cfg.dialect is .Ere { args.push(bytes_own(b"-E")) }
+    if cfg.mode is .Separate { args.push(bytes_own(b"-s")) }
+    if cfg.sep is .Nul { args.push(bytes_own(b"-z")) }
+    for s in cfg.scripts {
+        if s is .Expr { text } {
+            args.push(bytes_own(b"-e"))
+            args.push(text.clone())
+        }
+    }
+    let read_error: i32 = 0i32
+    if !original.rewind_stdin(rest.taken.len()) {
+        if rest.more {
+            if original.feed("sed", "BLOOD_SED_ORIGINAL", args, rest.taken.view_of(), sep_byte(cfg.sep)) is .Some(fed) {
+                if fed.read_error != 0i32 && fed.code == 0u8 { return complain(make_error_code("read error on stdin: ${errno_text(fed.read_error)}", 4u8)) }
+                if fed.broken && fed.code == 0u8 { return complain(make_error_code("couldn't pass the input on", 4u8)) }
+                return fed.code
+            }
+            // No child to be had: read it all first. A read that fails is reported before the rest is done.
+            read_error = original.read_rest(mut rest.taken)
+        }
+        if read_error != 0i32 { return complain(make_error_code("read error on stdin: ${errno_text(read_error)}", 4u8)) }
+        if !original.stdin_from(rest.taken.view_of()) { return complain(make_error_code("couldn't pass the input on", 4u8)) }
+    }
+    original.run("sed", "BLOOD_SED_ORIGINAL", args)
+}

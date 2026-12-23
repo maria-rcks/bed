@@ -1,0 +1,40 @@
+"""Fixed cases, complete within their bounds: `text.*text` over every short line of a few characters, whole and broken,
+and edits of files with an access list or another attribute. sed_set.py OLD NEW"""
+import itertools, os, subprocess, sys, tempfile
+OLD, NEW = [os.path.abspath(x) for x in sys.argv[1:3]]; os.chdir(tempfile.mkdtemp()); n = bad = 0
+def run(b, a, env="C.UTF-8", data=None): p = subprocess.run(["sed", *a], executable=b, input=data, capture_output=True, env={"PATH": "/usr/bin:/bin", "LC_ALL": env}); return p.returncode, p.stdout, p.stderr
+def same(what, x, y):
+    global n, bad
+    n += 1
+    if x != y:
+        bad += 1; i = next((i for i, (p, q) in enumerate(zip(x[1].split(b"\n"), y[1].split(b"\n"))) if p != q), 0)
+        if bad < 12: print("DIFFERENT", what, x[0], y[0], "line", i, x[1].split(b"\n")[i][:80], y[1].split(b"\n")[i][:80], x[2][:120], y[2][:120])
+SIGNS = [b"a", b"b", b"c", "\u00e9".encode(), b"\xff", b"\xc3", b"\xf8\x88\x80\x80\x80", b"\xed\xa0\x80"]
+lines = [b"".join(t) for k in range(7) for t in itertools.product(SIGNS[:4] if k > 5 else SIGNS[:6] if k > 4 else SIGNS, repeat=k)]
+good = b"\n".join(l for l in lines if l.isascii()) + b"\n"; mixed = b"\n".join(lines) + b"\n"; WORDS = ["a", "ab", "aa", "aba", "b", "bc", "abc"]
+for text, name in ((good, "ascii"), (mixed, "mixed")):
+    open("f", "wb").write(text)
+    for x, y in itertools.product(WORDS, WORDS):
+        for s in (f"s/{x}.*{y}/<&>/", f"s/{x}.*{y}/-/g", f"/{x}.*{y}/d"):
+            for env in ("C.UTF-8", "C") if s[0] == "/" else ("C.UTF-8",): same((s, name, env), run(OLD, [s, "f"], env), run(NEW, [s, "f"], env))
+        same((x, y, name, "pipe"), run(OLD, ["-n", f"s/{x}.*{y}/<&>/p"], data=text), run(NEW, ["-n", f"s/{x}.*{y}/<&>/p"], data=text))
+# every pair of small patterns on whole and broken characters, in three locales
+T = "\u00e9\na\u00e9\n\u00e9a\na\u00e9b\n \u00e9 \nx\u00e9x\n\u00e9\u00e9\na \u00e9 b\n\u65e5\u672c\n".encode() + b"\xff\n\xc3\n\xa9a\n\xff\xfe\na\xffb\n"
+A = ["\\B","\\b","\\<","\\>","\\w","\\W",r"x*","a*","","\\s*","[a-z]*","[^a]*","[^a]",".",".*","b\\?","[[:alpha:]]","[[:alpha:]]*","[[:space:]]*","\\S","\\S*","^","$","\\w*","\\W*","[\u00e9]","\u00e9","\u00e9*","[^\u00e9]","\u00e9\\?","\\(a\\|\\)","a\\{0,1\\}","[[:punct:]]","[[:print:]]","[^[:print:]]","[^[:space:]]","[[:upper:]]","\\`","\\'", "\\(x*\\)", "\\(^\\|x\\)", "[[:digit:]]*", "\\(\\w\\)*", "\\n*", "[a-z]\\{0,2\\}", "[]a]*", "[^]a]*", "\\t*"]
+for l in ("C", "C.UTF-8", "en_US.UTF-8"):
+    for x, y in itertools.product(A, [""] + A):
+        for s in (f"s/{x}{y}/X/g", f"s/{x}{y}/X/2", f"/{x}{y}/d", f"s/{x}{y}/<&>/gI"): same((s, l), run(OLD, [s], l, T), run(NEW, [s], l, T))
+# an access list, `user::rw- user:1234:rw- group::r-- mask::rw- other::---`, and a plain attribute
+ACL = bytes.fromhex("02000000" "01000600ffffffff" "02000600d2040000" "04000400ffffffff" "10000600ffffffff" "20000000ffffffff"); ran = 0
+for attr, value in (("system.posix_acl_access", ACL), ("user.note", b"kept?"), ("system.posix_acl_access", None)):
+    for a in (["-i", "s/a/b/"], ["-i.bak", "s/a/b/"], ["-i", "p"], ["-n", "-i", "1p"]):
+        got = []
+        for b in (OLD, NEW):
+            for x in os.listdir("."): os.unlink(x)
+            open("f", "wb").write(b"aa\nba\n"); os.chmod("f", 0o640)
+            try: value is not None and os.setxattr("f", attr, value); ran += value is not None
+            except OSError: pass
+            r = run(b, a + ["f"]); got.append((r[0], b"|".join([r[1]] + [b" ".join([x.encode(), oct(os.stat(x).st_mode).encode(), open(x, "rb").read()] + [k.encode() + b"=" + os.getxattr(x, k) for k in sorted(os.listxattr(x))]) for x in sorted(os.listdir("."))]).replace(b"\n", b"/"), r[2]))
+        same((attr, a), *got)
+if not ran: print("note: this file system takes no attributes, so that part proved nothing")
+print("fixed cases", n, "different", bad); sys.exit(bad > 0)

@@ -1,0 +1,179 @@
+/// Whether GNU sed is certain to accept a pattern. It refuses more than it looks: `[:space:]` in single
+/// brackets, `\1` inside its own group, `[z-a]`, `a\{2,1\}`. Running such a script anyway could change a
+/// file that GNU leaves alone. So this says yes only to forms that are known, and the original gets the
+/// rest, for its message or its own reading of it.
+namespace sed
+
+/// What stands before the place at hand: nothing yet in this branch, something that can be repeated, a
+/// repeat, or an edge like `^` or `\b`.
+@derive(Eq, Copy)
+priv enum Before { Nothing, Item, Repeat, Edge }
+
+/// The most often a repeat may ask for. GNU's own limit is higher, but large ones cost it memory.
+priv const MOST_TIMES: u64 = 255u64
+/// And for a single character or set.
+priv const MOST_OF_ONE: u64 = 1_000u64
+
+/// The place after `[:name:]` at `at`, or `.None` when that isn't one of the twelve classes.
+priv fn after_class(pat: [u8], at: u64) -> Option<u64> {
+    let rest: [u8] = pat[at..pat.len]
+    for name in ["[:alpha:]", "[:digit:]", "[:alnum:]", "[:upper:]", "[:lower:]", "[:space:]", "[:blank:]", "[:punct:]", "[:print:]", "[:graph:]", "[:cntrl:]", "[:xdigit:]"] {
+        if std.bytes.starts_with(rest, name) { return .Some(at + name.len) }
+    }
+    .None
+}
+
+/// Digits, small letters, capitals, or each other character for itself.
+priv fn kind_of(c: u8) -> u8 { if c >= '0' && c <= '9' { '0' } else if c >= 'a' && c <= 'z' { 'a' } else if c >= 'A' && c <= 'Z' { 'A' } else { c } }
+
+/// The place after the bracket expression whose `[` is at `at`, or `.None` for anything unusual in it.
+priv fn after_brackets(pat: [u8], at: u64, icase: bool) -> Option<u64> {
+    let i: u64 = at + 1u64
+    if i < pat.len && pat[i] == '^' { i += 1u64 }
+    if i >= pat.len { return .None }
+    // `[:space:]`, `[.x.]` and `[=x=]` without the second brackets, but not `[^:]` or `[:-]`.
+    let from: u64 = i
+    let sign: bool = pat[i] == ':' || pat[i] == '.' || pat[i] == '='
+    let first: bool = true
+    while i < pat.len {
+        let c: u8 = pat[i]
+        if c == ']' && !first { return if sign && i > from + 1u64 && pat[i - 1u64] == pat[from] { .None } else { .Some(i + 1u64) } }
+        first = false
+        let follows: u8 = if i + 1u64 < pat.len { pat[i + 1u64] } else { 0u8 }
+        if c == '[' && (follows == ':' || follows == '.' || follows == '=') {
+            i = after_class(pat, i)?
+            // A class can't begin a range.
+            if i + 1u64 < pat.len && pat[i] == '-' && pat[i + 1u64] != ']' { return .None }
+            continue
+        }
+        // GNU makes a form feed of `\f` here too, and others are two characters.
+        if c == '\\' && std.text.is_ascii_alnum(follows) && follows != 'n' && follows != 't' { return .None }
+        i += 1u64
+        if i + 1u64 < pat.len && pat[i] == '-' && pat[i + 1u64] != ']' {
+            let to: u8 = pat[i + 1u64]
+            if c == '\\' || to == '\\' || to == '[' || c >= 128u8 || to >= 128u8 || c > to { return .None }
+            // Without regard to case GNU also takes the ends in the other case, and then `[^-c]` runs backwards.
+            if icase && kind_of(c) != kind_of(to) { return .None }
+            i += 2u64
+            // Nor does the end of one begin another.
+            if i + 1u64 < pat.len && pat[i] == '-' && pat[i + 1u64] != ']' { return .None }
+        }
+    }
+    .None
+}
+
+/// The place after a repeat's numbers and closing bracket, from after its `{`.
+priv fn after_times(pat: [u8], from: u64, basic: bool, most: u64) -> Option<u64> {
+    let i: u64 = from
+    let numbers: [u64; 2] = [0u64, 0u64]
+    let given: [bool; 2] = [false, false]
+    let k: u64 = 0u64
+    while i < pat.len {
+        let c: u8 = pat[i]
+        if c >= '0' && c <= '9' {
+            numbers[k] = numbers[k] * 10u64 + (c - '0').to_u64()
+            given[k] = true
+            if numbers[k] > most { return .None }
+            i += 1u64
+        } else if c == ',' && k == 0u64 && given[0] {
+            k = 1u64
+            i += 1u64
+        } else { break }
+    }
+    if !given[0] || (given[1] && numbers[1] < numbers[0]) { return .None }
+    if basic {
+        if i + 1u64 >= pat.len || pat[i] != '\\' || pat[i + 1u64] != '}' { return .None }
+        return .Some(i + 2u64)
+    }
+    if i >= pat.len || pat[i] != '}' { return .None }
+    .Some(i + 1u64)
+}
+
+/// What a group holds after it was repeated, and what those inside it hold, is GNU's own way: nothing may
+/// refer back to them.
+priv fn forget(mut closed: [bool; 10], group: u64) {
+    if group > 0u64 { for k in group..10u64 { closed[k] = false } }
+}
+
+priv fn surely_accepted(pat: [u8], basic: bool, icase: bool) -> bool {
+    let i: u64 = 0u64
+    let before: Before = .Nothing
+    let count: u64 = 0u64
+    let open: Vec<u64> = []
+    let closed: [bool; 10] = [false; 10]
+    // The group that ends right here, or 0.
+    let group: u64 = 0u64
+    while i < pat.len {
+        let escaped: bool = pat[i] == '\\'
+        if escaped && i + 1u64 >= pat.len { return false }
+        let c: u8 = if escaped { pat[i + 1u64] } else { pat[i] }
+        let next: u64 = i + (if escaped { 2u64 } else { 1u64 })
+        // The operators are escaped in a basic pattern and bare in an extended one.
+        if escaped == basic && (c == '(' || c == ')' || c == '|' || c == '{' || c == '+' || c == '?') {
+            i = next
+            if c == '(' {
+                count += 1u64
+                open.push(count)
+                before = .Nothing
+            } else if c == ')' {
+                // With an empty branch GNU's choice of what a group holds is its own.
+                if open.len() == 0u64 || before is .Nothing { return false }
+                let n: u64 = open[open.len() - 1u64]
+                open.truncate(open.len() - 1u64)
+                if n < 10u64 { closed[n] = true }
+                before = .Item
+                group = n
+                continue
+            } else if c == '|' {
+                if before is .Nothing { return false }
+                before = .Nothing
+            } else {
+                if !(before is .Item) { return false }
+                if c == '{' {
+                    let .Some(after) = after_times(pat, i, basic, if group == 0u64 { MOST_OF_ONE } else { MOST_TIMES }) else { return false }
+                    i = after
+                }
+                before = .Repeat
+                forget(mut closed, group)
+            }
+            group = 0u64
+            continue
+        }
+        if escaped {
+            group = 0u64
+            if c >= '1' && c <= '9' {
+                if !closed[(c - '0').to_u64()] { return false }
+                before = .Item
+            } else if c == 'b' || c == 'B' || c == '<' || c == '>' || c == 96u8 || c == 39u8 {
+                before = .Edge
+            } else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '0' {
+                if !(c == 'w' || c == 'W' || c == 's' || c == 'S' || c == 'n' || c == 't' || c == 'r') { return false }
+                before = .Item
+            } else {
+                if c < 32u8 || c >= 127u8 { return false }
+                before = .Item
+            }
+            i = next
+            continue
+        }
+        if c == '[' {
+            let .Some(after) = after_brackets(pat, i, icase) else { return false }
+            i = after
+            before = .Item
+            group = 0u64
+            continue
+        }
+        if c == '*' {
+            // At the start of a basic pattern it is a star; elsewhere it needs something to repeat.
+            if before is .Item { before = .Repeat; forget(mut closed, group) } else if basic && i == 0u64 { before = .Item } else { return false }
+        } else if c == '^' || c == '$' {
+            // In an extended pattern these are edges everywhere. In the middle GNU's engines differ on them.
+            if !basic && c == '^' && !(before is .Nothing) { return false }
+            if !basic && c == '$' && next < pat.len && pat[next] != ')' && pat[next] != '|' { return false }
+            before = .Edge
+        } else { before = .Item }
+        group = 0u64
+        i = next
+    }
+    open.len() == 0u64 && (pat.len == 0u64 || !(before is .Nothing))
+}

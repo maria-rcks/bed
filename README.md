@@ -1,0 +1,54 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="logo/wordmark-dark.svg">
+  <img src="logo/wordmark-light.svg" alt="bed" height="56">
+</picture>
+
+`sed` for Linux, written in [Blood](https://blood-lang.org). Most of it began as `bsed` by [Anomaly](https://github.com/anomalyco/blood), the makers of Blood. It gives the same output, messages, exit codes and files as GNU sed 4.9, only sooner. What it isn't sure of, it leaves to the original.
+
+## How much faster
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
+  <img src="docs/numbers-light.svg" alt="Replace a word in 100 MB: bed 17 ms, ripgrep 244 ms, uutils 275 ms, GNU sed 413 ms, Perl 462 ms, FreeBSD 491 ms, sd 650 ms, BusyBox 826 ms, toybox 1.7 s. Replace a pattern in 100 MB: bed 26 ms, ripgrep 201 ms, GNU sed 328 ms, Perl 367 ms, uutils 593 ms, sd 646 ms, BusyBox 887 ms, FreeBSD 1.9 s, toybox 2.0 s. Print lines 100 to 200 of a small file: bed 287 µs, toybox 472 µs, BusyBox 722 µs, FreeBSD 831 µs, uutils 938 µs, GNU sed 940 µs, Perl 1.4 ms. Edit 20 small files: bed 1.4 ms, BusyBox 2.0 ms, FreeBSD 2.1 ms, sd 2.3 ms, GNU sed 2.4 ms, uutils 2.9 ms, Perl 3.3 ms, toybox 6.7 ms. Find lines by a pattern in a 100 MB pipe: bed 30 ms, ripgrep 54 ms, Perl 243 ms, GNU sed 278 ms, FreeBSD 454 ms, uutils 543 ms, BusyBox 621 ms, toybox 1.3 s. Print one line: toybox 304 µs, bed 316 µs, BusyBox 487 µs, FreeBSD 867 µs, GNU sed 992 µs, uutils 1.0 ms, Perl 1.6 ms." width="760">
+</picture>
+
+Fastest in 58 of 63 tests, tied in 4, behind in 1. Behind are lines found by a pattern in a 61 MB pipe, where ripgrep is ahead. All files were in memory, not on a disk.
+
+[All tests](docs/numbers.md)
+
+## Build
+
+You need Linux on x86-64 with a processor that has AVX2, [Blood](https://blood-lang.org) 0.0.20, clang 16 or newer, lld, and musl's static library (`musl-tools` on Debian and Ubuntu).
+
+```sh
+./build          # makes out/sed
+test/run.sh      # compares it with /usr/bin/sed, which should be GNU sed 4.9
+```
+
+Keep the original installed. bed looks for it in `/usr/bin` and a few other usual folders, or at the absolute path in `BLOOD_SED_ORIGINAL`. With `BLOOD_TOOLS_OFF=1` every call goes to the original.
+
+## What it does itself
+
+Before it reads anything, bed decides whether it covers a call. If not, the process becomes the original, with the same arguments. Covered are line ranges, `s`, `y`, `p`, `d`, `q`, `n`, `N`, `D`, `G`, `H`, `h`, `g`, `x`, `a`, `i`, `c`, `=`, `F`, labels and branches, with `-n`, `-e`, `-E`, `-s`, `-z` and `-i`.
+
+An edit with `-i` writes a new file beside the old one and renames it, as GNU sed does. A crash leaves the old text or the new, whole.
+
+In a UTF-8 locale, `\w`, letter classes and case changes are certain only on ASCII text, and `.` only on well-formed text. If each line stands alone, bed does the lines before the first odd one, and the original gets the rest.
+
+These always go to the original:
+
+- `w`, `e`, `r`, `R`, `l`, `-f`, `-u`, `--posix`, and escapes such as `\x41`
+- a script with a mistake in it, or one that GNU sed might refuse, before any file is touched, and a file that can't be read
+- `.` and `[^x]` in the C locale, and ranges such as `[a-z]` in locales other than C and C.UTF-8
+- `-i` on links, on files with access lists or other extended attributes, and on machines with SELinux
+- everything on macOS
+
+## Tests
+
+`test/run.sh` compares both programs on random scripts and text, on broken scripts, on edits that are killed or run out of space, and on streams that change hands half way.
+
+Of GNU sed's own suite 61 tests can run in our setup, and bed passes all of them, as GNU sed does. `test/gnu_suite.sh` fetches the suite and runs it. `test/alone.sh` checks what happens without an original; it changes `/usr/bin`, so run it only in a throwaway container.
+
+## License
+
+[GPL-3.0-or-later](LICENSE), like GNU sed. [ORIGINS.md](ORIGINS.md) says why, and [THIRD-PARTY.md](THIRD-PARTY.md) what is in here from others.

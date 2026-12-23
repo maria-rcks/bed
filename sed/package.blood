@@ -1,0 +1,11 @@
+/// Started as Anomaly's `apps/bsed` (MIT, github.com/anomalyco/blood at d5715270f6fe).
+Package {
+    name: "sed"
+    src: "."
+    entry: "sed.main"
+    deps: [
+        Dep { name: "original", allow_ffi: true }
+        Dep { name: "regex", source: .Blood, caps: [] }
+    ]
+    ffi: Ffi {}
+}
