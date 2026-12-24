@@ -37,6 +37,13 @@ for attr, value in (("system.posix_acl_access", ACL), ("user.note", b"kept?"), (
             r = run(b, a + ["f"]); got.append((r[0], b"|".join([r[1]] + [b" ".join([x.encode(), oct(os.stat(x).st_mode).encode(), open(x, "rb").read()] + [k.encode() + b"=" + os.getxattr(x, k) for k in sorted(os.listxattr(x))]) for x in sorted(os.listdir("."))]).replace(b"\n", b"/"), r[2]))
         same((attr, a), *got)
 if not ran: print("note: this file system takes no attributes, so that part proved nothing")
+# a NUL that `H`, `G` and `N` put between two lines under -z, where case and patterns may stop
+open("z1", "wb").write(b"one two x"); open("z2", "wb").write(b"three"); open("z3", "wb").write(b"one\0two x"); open("z4", "wb").write(b"\0thr\xc3\xa9e\0")
+for join in ("H;x;", "H;$!d;x;", "G;", "h;G;", "x;G;", "N;", "$!N;", "H;g;", "H;x;s/^.//;"):
+    for change in (r"s/.*/\U&/", r"s/[a-z]*$/\U&/", r"s/\(.\)\(.*\)/\u\1\L\2/", r"s/o/\U&/g", r"s/.*/\u&/", r"s/T/\l&/I", "s/.*/<&>/", "s/[^o]*/-/g", "s/\\w/X/g", "s/x.t/-/", "s/[a-z]$/X/", "y/ot/OT/", "s/T/X/Ig"):
+        for l in ("C", "C.UTF-8", "en_US.UTF-8"):
+            for z in (["-z"], ["-z", "-n"], []):
+                q = [*z, join + change + (";p" if "-n" in z else "")]; [same((q, l, f), run(OLD, [*q, *f], l), run(NEW, [*q, *f], l)) for f in (["z1"], ["z1", "z2"], ["-s", "z1", "z2"], ["z3", "z4"])]; same((q, l, "pipe"), run(OLD, q, l, b"s"), run(NEW, q, l, b"s"))
 # little room on the stack, and an original that isn't there: all of the output or none of it, and one sentence
 import resource
 open("g", "w").write("".join(f"line {i} of text\n" for i in range(100000)) + "caf\u00e9\n")

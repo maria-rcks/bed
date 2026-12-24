@@ -1029,6 +1029,8 @@ priv fn parse_program(script_bytes: [u8], cfg: CliConfig) -> Program fails { Sed
     par_resolve_jumps(mut st0)?
     if st0.reuses { for k in 0u64..st0.prog.regexes.len() { par_note_steps(mut st0, k)? } }
     let ParState { prog, .. } = move st0
+    // GNU changes case only up to a NUL, and with `-z` `H`, `G` and `N` put one between two lines.
+    if prog.changes_case && cfg.sep is .Nul { prog.needs_original = true }
     if script_has_odd_escape(script_bytes) || ((prog.changes_case || prog.reads_chars) && beyond_ascii(script_bytes)) { prog.needs_original = true }
     // `s//\1/` takes the last pattern that was tried. If one of them has no such group, GNU may stop there.
     for s in prog.substs {

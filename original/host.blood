@@ -235,6 +235,12 @@ priv enum Passed { All, ReaderLeft, NotRead { code: i32 }, NotWritten }
 /// included. Only whole lines are passed on: one that a failed read cuts off is no line for the
 /// original either. `.None` when the child could not be started.
 pub fn feed(name: str, override_var: str, args: Vec<std.bytes.Bytes>, taken: [u8], sep: Option<u8>, sparing: bool) -> Option<Fed> needs { HostSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    feed_records(name, override_var, args, taken, sep, if sparing { 10_240u64 } else { 0u64 })
+}
+
+/// [[feed]] for an original that reads `record` bytes at a time and may stop before the end: it gets no more than it
+/// waits for. With 0 it gets everything.
+pub fn feed_records(name: str, override_var: str, args: Vec<std.bytes.Bytes>, taken: [u8], sep: Option<u8>, record: u64) -> Option<Fed> needs { HostSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let ends: [i32; 2] = [0i32; 2]
     // Both ends close by themselves when the child becomes the original.
     let piped: bool = try { let _ = HostSys.pipe2(mut ends, 0o2000000i32)?; true } catch { std.os.Errno { .. } => false }
@@ -263,8 +269,8 @@ pub fn feed(name: str, override_var: str, args: Vec<std.bytes.Bytes>, taken: [u8
     let _ = HostSys.signal(13i32, 1u64)
     // What the original doesn't take is lost to the next program. So where that matters the pipe is as small as
     // it can be, and gets no more than the original waits for.
-    if sparing { let _ = try HostSys.fcntl_with(ends[1], 1031i32, 4096i32) }
-    let passed: Passed = pass_lines(taken, ends[1], sep, if sparing { child } else { 0i32 })
+    if record > 0u64 { let _ = try HostSys.fcntl_with(ends[1], 1031i32, 4096i32) }
+    let passed: Passed = pass_lines(taken, ends[1], sep, if record > 0u64 { child } else { 0i32 }, record)
     let broken: bool = passed is .NotWritten
     let closed: bool = try { let _ = HostSys.close(ends[1])?; true } catch { std.os.Errno { .. } => false }
     if !closed {
@@ -306,6 +312,20 @@ priv fn state_of(pid: i32) -> u8 needs { HostSys } {
     } catch { std.os.Errno { .. } => 0u8 }
 }
 
+/// Whether `pid` sleeps in a read of its standard input, seen in one look: of two, the second could find it asleep
+/// for another reason. `.None` where the system doesn't say.
+priv fn waits_for_input(pid: i32) -> Option<bool> needs { HostSys } {
+    try {
+        let path: std.bytes.Bytes = c_text("/proc/$pid/syscall")?
+        let fd: i32 = HostSys.open(path.view_of(), 0o2000000i32)?
+        let raw: [u8; 256] = [0u8; 256]
+        let n: i64 = try { HostSys.read(fd, mut raw, 256u64)? } catch { std.os.Errno { .. } => 0i64 }
+        let _ = HostSys.close(fd)?
+        // The number of the call and its arguments, or "running": 0 is `read`.
+        if n <= 0i64 { .None } else { .Some(std.bytes.starts_with(raw, b"0 0x0 ")) }
+    } catch { std.os.Errno { .. } => .None }
+}
+
 /// Waits until the original has taken all that is in the pipe and sleeps, waiting for more. False when it is
 /// done instead: then nothing more may be read for it. The pipe has room for one page, so it takes something
 /// new only when it is empty.
@@ -319,7 +339,10 @@ priv fn wants_more(to: i32, child: i32) -> bool needs { HostSys } {
         let what: u64 = watched[0] >> 48u64
         if (what & 8u64) != 0u64 { return false }
         if !empty { empty = (what & 4u64) != 0u64; continue }
-        let state: u8 = state_of(child)
+        let reads: Option<bool> = waits_for_input(child)
+        // Its end shows as a pipe without a reader.
+        if reads is .Some(false) { tries += 1u64; continue }
+        let state: u8 = if reads is .Some(_) { 'S' } else { state_of(child) }
         if state == 'Z' { return false }
         if state == 'S' || (state == 0u8 && tries > 205u64) {
             let last: [u64; 1] = [to.to_u64()]
@@ -332,7 +355,7 @@ priv fn wants_more(to: i32, child: i32) -> bool needs { HostSys } {
 
 /// Passes `taken` and then standard input to `to`, line by line, until either end is done. With a `child`, no
 /// more than that one asks for.
-priv fn pass_lines(taken: [u8], to: i32, sep: Option<u8>, child: i32) -> Passed needs { HostSys } {
+priv fn pass_lines(taken: [u8], to: i32, sep: Option<u8>, child: i32, record: u64) -> Passed needs { HostSys } {
     let held: std.bytes.Bytes = std.bytes.Bytes.new()
     held.push_bytes(taken)
     let buf: Vec<u8> = Vec.filled(65536u64, 0u8)
@@ -353,8 +376,8 @@ priv fn pass_lines(taken: [u8], to: i32, sep: Option<u8>, child: i32) -> Passed 
         try { let _ = HostSys.poll(mut watched, 2u64, 0i32 - 1i32)? } catch { std.os.Errno { code } => if code == 4i32 { continue } else { return .NotRead { code } } }
         if (watched[1] >> 48u64) != 0u64 { return .ReaderLeft }
         if (watched[0] >> 48u64) == 0u64 { continue }
-        // A sparing reader waits for the rest of its record of 10,240 bytes, which may come in small pieces.
-        let most: u64 = if child > 0i32 { 10240u64 - given % 10240u64 } else { 65536u64 }
+        // A sparing reader waits for the rest of its record, which may come in small pieces.
+        let most: u64 = if child > 0i32 { std.num.min(record - given % record, 65536u64) } else { 65536u64 }
         let n: i64 = try { HostSys.read(0i32, mut buf.slice_mut(0u64, most), most)? } catch { std.os.Errno { code } => if code == 4i32 { continue } else { return .NotRead { code } } }
         if n <= 0i64 {
             try { write_whole(to, held.view_of())? } catch { std.os.Errno { code } => return if code == 32i32 { .ReaderLeft } else { .NotWritten } }
