@@ -51,7 +51,8 @@ priv fn vm_flush_out(mut st: VmState, mut out: OutWriter) -> bool needs { std.sy
 priv fn vm_flush_if_due(mut st: VmState, mut out: OutWriter) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
     if st.broken_pipe { return false }
     if st.out.len() == 0u64 { return true }
-    if !st.unbuffered && st.out.len() < st.flush_mark { return true }
+    // The writer holds back a part of a block of its own, and together that may be a whole one.
+    if !st.unbuffered && st.out.len() + (if st.flush_mark == VM_FLUSH_MARK { 0u64 } else { out.buf.len() }) < st.flush_mark { return true }
     vm_flush_out(mut st, mut out)?
 }
 
