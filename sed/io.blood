@@ -603,6 +603,7 @@ pub fn ChunkSource.open_file(path: str) -> ChunkSource needs { std.sys.Fs } fail
 
 /// Appends one chunk read onto `s.buf` through `std.sys.Stdio` or `std.sys.Fs`; `0` is EOF.
 pub fn ChunkSource.read_more(mut s: ChunkSource) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    if s.buf.len() > LONGEST { fail too_long() }
     s.buf.reserve(IO_BUF_CAP)
     let got: u64 = try {
         if s.fd_slot.is_empty_linear() {
@@ -616,6 +617,9 @@ pub fn ChunkSource.read_more(mut s: ChunkSource) -> u64 needs { std.sys.Fs, std.
     }
     got
 }
+
+/// What GNU says when a line from a pipe is longer than its patterns can look through.
+priv fn too_long() -> SedError { make_error_code("regex input buffer length larger than INT_MAX", 4u8) }
 
 /// Reads a live source to its end and drops the bytes. GNU sed always reads all of its input, so
 /// the program writing it ends normally and nothing is left for the next reader.
@@ -836,6 +840,7 @@ priv fn LineReader.refill(mut r: LineReader) -> u64 needs { std.sys.Fs, std.sys.
         r.buf.consume(skip)
         r.pos = 0u64
     }
+    if r.buf.len() > LONGEST { fail too_long() }
     r.buf.reserve(IO_BUF_CAP)
     let got_res: Result<u64, std.sys.IoError> = try {
         let got: u64 = match r.source {

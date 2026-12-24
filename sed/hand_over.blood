@@ -69,13 +69,13 @@ priv fn finish_with_original(cfg: CliConfig, move rest: Remainder) -> u8 needs {
     let read_error: i32 = 0i32
     if !original.rewind_stdin(rest.taken.len()) {
         if rest.more {
-            if original.feed("sed", "BLOOD_SED_ORIGINAL", args, rest.taken.view_of(), sep_byte(cfg.sep)) is .Some(fed) {
+            if original.feed("sed", "BLOOD_SED_ORIGINAL", args, rest.taken.view_of(), .Some(sep_byte(cfg.sep))) is .Some(fed) {
                 if fed.read_error != 0i32 && fed.code == 0u8 { return complain(make_error_code("read error on stdin: ${errno_text(fed.read_error)}", 4u8)) }
                 if fed.broken && fed.code == 0u8 { return complain(make_error_code("couldn't pass the input on", 4u8)) }
                 return fed.code
             }
             // No child to be had: read it all first. A read that fails is reported before the rest is done.
-            read_error = original.read_rest(mut rest.taken)
+            read_error = original.read_rest(mut rest.taken, std.u64.MAX)
         }
         if read_error != 0i32 { return complain(make_error_code("read error on stdin: ${errno_text(read_error)}", 4u8)) }
         if !original.stdin_from(rest.taken.view_of()) { return complain(make_error_code("couldn't pass the input on", 4u8)) }

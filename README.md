@@ -29,7 +29,7 @@ Keep the original installed. bed looks for it in `/usr/bin` and a few other usua
 
 ## What it does itself
 
-Before it reads anything, bed decides whether it covers a call. If not, the process becomes the original, with the same arguments. Covered are line ranges, `s`, `y`, `p`, `d`, `q`, `n`, `N`, `D`, `G`, `H`, `h`, `g`, `x`, `a`, `i`, `c`, `=`, `F`, labels and branches, with `-n`, `-e`, `-E`, `-s`, `-z` and `-i`.
+Before it reads anything, bed decides whether it covers a call. If not, the process becomes the original, with the same arguments. Covered are line ranges, `s`, `y`, `p`, `d`, `q`, `n`, `N`, `D`, `G`, `H`, `h`, `g`, `x`, `a`, `i`, `c`, `=`, labels and branches, with `-n`, `-e`, `-E`, `-s`, `-z` and `-i`.
 
 An edit with `-i` writes a new file beside the old one and renames it, as GNU sed does. A crash leaves the old text or the new, whole.
 
@@ -38,7 +38,8 @@ In a UTF-8 locale, `\w`, letter classes and case changes are certain only on ASC
 These always go to the original:
 
 - `w`, `e`, `r`, `R`, `l`, `-f`, `-u`, `--posix`, and escapes such as `\x41`
-- a script with a mistake in it, or one that GNU sed might refuse, before any file is touched, and a file that can't be read
+- a script with a mistake in it, or one that isn't written plainly, before any file is touched, and a file that can't be read
+- `\B`, a `$` or `^` in the middle of a pattern, `//` without a pattern of its own beside it, and files over 2 GB
 - `.` and `[^x]` in the C locale, and ranges such as `[a-z]` in locales other than C and C.UTF-8
 - `-i` on links, on files with access lists or other extended attributes, and on machines with SELinux
 - everything on macOS

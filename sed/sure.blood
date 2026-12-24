@@ -1,7 +1,8 @@
 /// Whether GNU sed is certain to accept a pattern. It refuses more than it looks: `[:space:]` in single
 /// brackets, `\1` inside its own group, `[z-a]`, `a\{2,1\}`. Running such a script anyway could change a
 /// file that GNU leaves alone. So this says yes only to forms that are known, and the original gets the
-/// rest, for its message or its own reading of it.
+/// rest, for its message or its own reading of it. The parser asks here as well for labels, delimiters
+/// and numbers, and hands over every script that isn't written plainly.
 namespace sed
 
 /// What stands before the place at hand: nothing yet in this branch, something that can be repeated, a
@@ -103,6 +104,7 @@ priv fn surely_accepted(pat: [u8], basic: bool, icase: bool) -> bool {
     let closed: [bool; 10] = [false; 10]
     // The group that ends right here, or 0.
     let group: u64 = 0u64
+    let edges: bool = false
     while i < pat.len {
         let escaped: bool = pat[i] == '\\'
         if escaped && i + 1u64 >= pat.len { return false }
@@ -144,13 +146,15 @@ priv fn surely_accepted(pat: [u8], basic: bool, icase: bool) -> bool {
             if c >= '1' && c <= '9' {
                 if !closed[(c - '0').to_u64()] { return false }
                 before = .Item
-            } else if c == 'b' || c == 'B' || c == '<' || c == '>' || c == 96u8 || c == 39u8 {
+            } else if c == 'b' || c == '<' || c == '>' {
+                // `\B` and the ends of the text: GNU's engines disagree on where they are.
+                edges = true
                 before = .Edge
             } else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '0' {
                 if !(c == 'w' || c == 'W' || c == 's' || c == 'S' || c == 'n' || c == 't' || c == 'r') { return false }
                 before = .Item
             } else {
-                if c < 32u8 || c >= 127u8 { return false }
+                if !plain_when_escaped(c, basic) { return false }
                 before = .Item
             }
             i = next
@@ -166,14 +170,48 @@ priv fn surely_accepted(pat: [u8], basic: bool, icase: bool) -> bool {
         if c == '*' {
             // At the start of a basic pattern it is a star; elsewhere it needs something to repeat.
             if before is .Item { before = .Repeat; forget(mut closed, group) } else if basic && i == 0u64 { before = .Item } else { return false }
-        } else if c == '^' || c == '$' {
-            // In an extended pattern these are edges everywhere. In the middle GNU's engines differ on them.
-            if !basic && c == '^' && !(before is .Nothing) { return false }
-            if !basic && c == '$' && next < pat.len && pat[next] != ')' && pat[next] != '|' { return false }
+        } else if c == '^' {
+            // Only where a branch begins. Elsewhere GNU's engines differ on whether it is a character.
+            if !(before is .Nothing) { return false }
+            before = .Edge
+        } else if c == '$' {
+            // And only where one ends, by the operators of this very dialect: `$)` in a basic pattern is
+            // neither an end nor two characters to GNU.
+            let end: u64 = if basic { next + 1u64 } else { next }
+            if next < pat.len && !(end < pat.len && (!basic || pat[next] == '\\') && (pat[end] == ')' || pat[end] == '|')) { return false }
             before = .Edge
         } else { before = .Item }
         group = 0u64
         i = next
     }
-    open.len() == 0u64 && (pat.len == 0u64 || !(before is .Nothing))
+    if open.len() > 0u64 || (pat.len > 0u64 && before is .Nothing) { return false }
+    // Where an empty match may stand beside a word's edge is GNU's own way too.
+    if edges {
+        let at: u64 = 0u64
+        let odd: bool = false
+        if branches_can_be_empty(pat, basic, mut at, mut odd, 0u64) { return false }
+    }
+    true
 }
+
+/// The signs that a backslash makes ordinary, or leaves so, in either dialect.
+priv fn plain_when_escaped(c: u8, basic: bool) -> bool {
+    for k in b".*[]^$/\\&-,:;\"!#%=@~_ " { if c == k { return true } }
+    !basic && (c == '+' || c == '?' || c == '(' || c == ')' || c == '{' || c == '}' || c == '|')
+}
+
+/// A label that every version of GNU sed reads the same: letters, digits and `_`.
+priv fn plain_label(name: str) -> bool {
+    let raw: [u8] = name
+    for c in raw { if !(std.text.is_ascii_alnum(c) || c == '_') { return false } }
+    raw.len > 0u64
+}
+
+/// The signs that may part an `s` command's pattern from its text.
+priv fn plain_delimiter(c: u8) -> bool {
+    for k in b"/|,#:@!%~=;_" { if c == k { return true } }
+    false
+}
+
+/// Numbers of lines, steps and matches up to here are nothing special to anyone.
+priv const MOST_COUNTED: u64 = 1_000_000_000u64

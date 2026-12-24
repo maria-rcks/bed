@@ -324,7 +324,7 @@ priv fn plan_call(args: Vec<std.bytes.Bytes>) -> Option<Covered> needs { std.sys
     if !(std.os.target() is .Linux) { return .None }
     if std.sys.Env.var("POSIXLY_CORRECT") is .Some(_) { return .None }
     let mode: CharMode = char_mode()
-    if mode is .Unknown || !original.fd_open(1i32) { return .None }
+    if mode is .Unknown || !original.fd_open(1i32) || !original.at_ease(false, true) { return .None }
     let parsed: Option<Covered> = try {
         let outcome: CliOutcome = parse_cli_raw(args, false)?
         if !(outcome.kind is .Run) { return .None }

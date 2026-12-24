@@ -37,4 +37,10 @@ for attr, value in (("system.posix_acl_access", ACL), ("user.note", b"kept?"), (
             r = run(b, a + ["f"]); got.append((r[0], b"|".join([r[1]] + [b" ".join([x.encode(), oct(os.stat(x).st_mode).encode(), open(x, "rb").read()] + [k.encode() + b"=" + os.getxattr(x, k) for k in sorted(os.listxattr(x))]) for x in sorted(os.listdir("."))]).replace(b"\n", b"/"), r[2]))
         same((attr, a), *got)
 if not ran: print("note: this file system takes no attributes, so that part proved nothing")
+# little room on the stack, and an original that isn't there: all of the output or none of it, and one sentence
+import resource
+open("g", "w").write("".join(f"line {i} of text\n" for i in range(100000)) + "caf\u00e9\n")
+for s in ("s/\\w/X/", "s/some/S/", "s/\\(t.*\\)/<\\1>/"):
+    for k in (64, 128, 512): same((s, "stack", k), *(((p.returncode, p.stdout, p.stderr) for p in (subprocess.run(["sed", s, "g"], executable=b, capture_output=True, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_STACK, (k << 10, k << 10))) for b in (OLD, NEW)))))
+    p = subprocess.run([NEW, s, "g"], capture_output=True, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "BLOOD_SED_ORIGINAL": "/nonexistent"}); whole = run(OLD, [s, "g"])[1]; same((s, "no original"), (0, b"right", b""), (0, b"right", b"") if (p.returncode, p.stdout) == (0, whole) or (p.returncode, p.stdout) == (127, b"") and p.stderr.count(b"\n") == 1 else (p.returncode, p.stdout[-60:], p.stderr))
 print("fixed cases", n, "different", bad); sys.exit(bad > 0)
