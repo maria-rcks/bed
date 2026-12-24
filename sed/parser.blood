@@ -703,7 +703,10 @@ priv fn par_subst(src: [u8], mut st: ParState, dialect: RegexDialect) -> Op fail
         if global || nth > 1u64 { st.reuses = true }
         .None
     }
-    if max_group > 0u8 { st.prog.reads_groups = true }
+    if max_group > 0u8 {
+        st.prog.reads_groups = true
+        if pat.len() == 0u64 || !holds_plainly(pat, dialect is .Bre) { st.prog.needs_original = true }
+    }
     for part in parts { if part is .Case { .. } { st.prog.changes_case = true } }
     let sid: SubstId = SubstId { raw: st.prog.substs.len().to_u32() }
     st.prog.substs.push(SubstCmd {

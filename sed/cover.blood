@@ -353,7 +353,11 @@ priv fn last_pattern_known(prog: Program) -> bool {
     for ins in prog.instrs {
         let own: bool = false
         match ins.addr.spec {
-            .One { addr: .Regex { re } } => { if re is .None { return false }; own = !ins.addr.negated },
+            .One { addr: .Regex { re } } => match re {
+                .None => return false,
+                // `s//x/` after `/re/I` takes over its flag as well, by a rule of its own.
+                .Some(id) => own = !ins.addr.negated && !prog.regexes[id.raw.to_u64()].icase,
+            },
             .Range { a1, a2, .. } => if a1 is .Regex { re: .None } || a2 is .Regex { re: .None } { return false },
             _ => (),
         }

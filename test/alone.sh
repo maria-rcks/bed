@@ -29,5 +29,15 @@ for t in "$@"; do
   printf '#!/bin/sh\n# %s is not used here\nexec %s "$@"\n' "$d/$t" "$w/real-$t" > /usr/bin/$t; chmod 755 /usr/bin/$t; found "a script around the original" $R "$d/$t" "${call[@]}"
   cp "$d/$t" /usr/bin/$t; found "the wish is the original" env $V="$w/real-$t" $R "$d/$t" "${call[@]}"
   rm /usr/bin/$t; cp "$w/real-$t" /usr/bin/$t
+  # as little address space as the original gets along with
+  case $t in sed) less=(s/1/2/) ;; jq) less=(-c .) ;; gzip) less=(-c) ;; tar) less=(-tf "$w/little.tar") ;; esac; tar -cf "$w/little.tar" -C / etc/hostname; echo '{"a":1}' | "$w/real-$t" "${less[@]}" > "$w/$t.want"
+  echo '{"a":1}' > "$w/one"
+  for mb in 4 5 6 7 8 9 10 12 16; do
+    # where things land in memory changes from start to start, so several times each
+    fine=0; for x in real new; do for _ in 1 2 3 4 5 6 7 8; do
+      [ $x = real ] && p=$w/real-$t || p=$d/$t; (ulimit -c 0; ulimit -v $((mb * 1024)); exec "$p" "${less[@]}" < "$w/one" > "$w/$x.out" 2> /dev/null) && cmp -s "$w/$x.out" "$w/$t.want" 2> /dev/null && fine=$((fine + 1))
+    done 2> /dev/null; [ $x = real ] && { theirs=$fine; fine=0; }; done
+    [ $theirs -lt 8 ] || [ $fine = 8 ] || no "$t with $mb MB of address space: right $fine times of 8, the original always"
+  done
 done
 echo "alone: $# tools, wrong $bad"; rm -rf "$w"; exit $((bad > 0))

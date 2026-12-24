@@ -39,7 +39,8 @@ These always go to the original:
 
 - `w`, `e`, `r`, `R`, `l`, `-f`, `-u`, `--posix`, and escapes such as `\x41`
 - a script with a mistake in it, or one that isn't written plainly, before any file is touched, and a file that can't be read
-- `\B`, a `$` or `^` in the middle of a pattern, `//` without a pattern of its own beside it, and files over 2 GB
+- `^` and `$` anywhere but at the two ends of a pattern, `\b` and its relatives, `\1` inside a pattern, and `\1` in the text when a group is repeated or there is a choice
+- `//` without a pattern of its own beside it, and files over 2 GB
 - `.` and `[^x]` in the C locale, and ranges such as `[a-z]` in locales other than C and C.UTF-8
 - `-i` on links, on files with access lists or other extended attributes, and on machines with SELinux
 - everything on macOS

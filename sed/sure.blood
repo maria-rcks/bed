@@ -90,21 +90,16 @@ priv fn after_times(pat: [u8], from: u64, basic: bool, most: u64) -> Option<u64>
     .Some(i + 1u64)
 }
 
-/// What a group holds after it was repeated, and what those inside it hold, is GNU's own way: nothing may
-/// refer back to them.
-priv fn forget(mut closed: [bool; 10], group: u64) {
-    if group > 0u64 { for k in group..10u64 { closed[k] = false } }
-}
-
 priv fn surely_accepted(pat: [u8], basic: bool, icase: bool) -> bool {
     let i: u64 = 0u64
     let before: Before = .Nothing
     let count: u64 = 0u64
     let open: Vec<u64> = []
-    let closed: [bool; 10] = [false; 10]
     // The group that ends right here, or 0.
     let group: u64 = 0u64
-    let edges: bool = false
+    // Whether there is a `^` or `$`, and a choice outside of all groups.
+    let anchored: bool = false
+    let split: bool = false
     while i < pat.len {
         let escaped: bool = pat[i] == '\\'
         if escaped && i + 1u64 >= pat.len { return false }
@@ -122,12 +117,12 @@ priv fn surely_accepted(pat: [u8], basic: bool, icase: bool) -> bool {
                 if open.len() == 0u64 || before is .Nothing { return false }
                 let n: u64 = open[open.len() - 1u64]
                 open.truncate(open.len() - 1u64)
-                if n < 10u64 { closed[n] = true }
                 before = .Item
                 group = n
                 continue
             } else if c == '|' {
                 if before is .Nothing { return false }
+                if open.len() == 0u64 { split = true }
                 before = .Nothing
             } else {
                 if !(before is .Item) { return false }
@@ -136,21 +131,16 @@ priv fn surely_accepted(pat: [u8], basic: bool, icase: bool) -> bool {
                     i = after
                 }
                 before = .Repeat
-                forget(mut closed, group)
             }
             group = 0u64
             continue
         }
         if escaped {
             group = 0u64
-            if c >= '1' && c <= '9' {
-                if !closed[(c - '0').to_u64()] { return false }
-                before = .Item
-            } else if c == 'b' || c == '<' || c == '>' {
-                // `\B` and the ends of the text: GNU's engines disagree on where they are.
-                edges = true
-                before = .Edge
-            } else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '0' {
+            // A `\1` in the pattern itself, the edges of words and the ends of the text have rules in GNU's
+            // engines that nobody can say in a sentence.
+            if (c >= '1' && c <= '9') || c == 'b' || c == 'B' || c == '<' || c == '>' || c == 96u8 || c == 39u8 { return false }
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '0' {
                 if !(c == 'w' || c == 'W' || c == 's' || c == 'S' || c == 'n' || c == 't' || c == 'r') { return false }
                 before = .Item
             } else {
@@ -169,29 +159,20 @@ priv fn surely_accepted(pat: [u8], basic: bool, icase: bool) -> bool {
         }
         if c == '*' {
             // At the start of a basic pattern it is a star; elsewhere it needs something to repeat.
-            if before is .Item { before = .Repeat; forget(mut closed, group) } else if basic && i == 0u64 { before = .Item } else { return false }
-        } else if c == '^' {
-            // Only where a branch begins. Elsewhere GNU's engines differ on whether it is a character.
-            if !(before is .Nothing) { return false }
-            before = .Edge
-        } else if c == '$' {
-            // And only where one ends, by the operators of this very dialect: `$)` in a basic pattern is
-            // neither an end nor two characters to GNU.
-            let end: u64 = if basic { next + 1u64 } else { next }
-            if next < pat.len && !(end < pat.len && (!basic || pat[next] == '\\') && (pat[end] == ')' || pat[end] == '|')) { return false }
+            if before is .Item { before = .Repeat } else if basic && i == 0u64 { before = .Item } else { return false }
+        } else if c == '^' || c == '$' {
+            // Only as the very first and the very last sign. Anywhere else, in a group, beside a choice or in
+            // the middle, GNU's engines differ on whether it is an edge, a character, or neither.
+            if c == '^' && i > 0u64 { return false }
+            if c == '$' && next < pat.len { return false }
+            anchored = true
             before = .Edge
         } else { before = .Item }
         group = 0u64
         i = next
     }
     if open.len() > 0u64 || (pat.len > 0u64 && before is .Nothing) { return false }
-    // Where an empty match may stand beside a word's edge is GNU's own way too.
-    if edges {
-        let at: u64 = 0u64
-        let odd: bool = false
-        if branches_can_be_empty(pat, basic, mut at, mut odd, 0u64) { return false }
-    }
-    true
+    !(anchored && split)
 }
 
 /// The signs that a backslash makes ordinary, or leaves so, in either dialect.
@@ -215,3 +196,23 @@ priv fn plain_delimiter(c: u8) -> bool {
 
 /// Numbers of lines, steps and matches up to here are nothing special to anyone.
 priv const MOST_COUNTED: u64 = 1_000_000_000u64
+
+/// Whether what each group holds afterwards follows from one simple rule: every group is there exactly once,
+/// and the earlier ones take as much as they can. With a repeat on a group or a choice anywhere, which
+/// round or which branch counts is GNU's own way, and `\1` in the text would show it.
+priv fn holds_plainly(pat: [u8], basic: bool) -> bool {
+    let i: u64 = 0u64
+    while i < pat.len {
+        let escaped: bool = pat[i] == '\\' && i + 1u64 < pat.len
+        let c: u8 = if escaped { pat[i + 1u64] } else { pat[i] }
+        if !escaped && c == '[' { i = bracket_end(pat, i + 1u64); continue }
+        i += if escaped { 2u64 } else { 1u64 }
+        if escaped != basic { continue }
+        if c == '|' { return false }
+        if c != ')' || i >= pat.len { continue }
+        let sign: bool = pat[i] == '\\' && i + 1u64 < pat.len
+        let q: u8 = if sign { pat[i + 1u64] } else { pat[i] }
+        if (!sign && q == '*') || (sign == basic && (q == '+' || q == '?' || q == '{')) { return false }
+    }
+    true
+}
