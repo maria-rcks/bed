@@ -3,16 +3,16 @@
   <img src="logo/wordmark-light.svg" alt="bed" height="56">
 </picture>
 
-`sed` for Linux, written in [Blood](https://blood-lang.org). Most of it began as `bsed` by [Anomaly](https://github.com/anomalyco/blood), the makers of Blood. It gives the same output, messages, exit codes and files as GNU sed 4.9, only sooner. What it isn't sure of, it leaves to the original.
+`sed` for Linux, written in [Blood](https://blood-lang.org) and built on Anomaly's [`bsed`](https://github.com/anomalyco/blood). It gives the same output, messages, exit codes and files as GNU sed 4.9, only sooner. What it isn't sure of, it leaves to the original.
 
 ## How much faster
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
-  <img src="docs/numbers-light.svg" alt="Replace a word in 100 MB: bed 17 ms, ripgrep 244 ms, uutils 275 ms, GNU sed 413 ms, Perl 462 ms, FreeBSD 491 ms, sd 650 ms, BusyBox 826 ms, toybox 1.7 s. Replace a pattern in 100 MB: bed 26 ms, ripgrep 201 ms, GNU sed 328 ms, Perl 367 ms, uutils 593 ms, sd 646 ms, BusyBox 887 ms, FreeBSD 1.9 s, toybox 2.0 s. Print lines 100 to 200 of a small file: bed 287 µs, toybox 472 µs, BusyBox 722 µs, FreeBSD 831 µs, uutils 938 µs, GNU sed 940 µs, Perl 1.4 ms. Edit 20 small files: bed 1.4 ms, BusyBox 2.0 ms, FreeBSD 2.1 ms, sd 2.3 ms, GNU sed 2.4 ms, uutils 2.9 ms, Perl 3.3 ms, toybox 6.7 ms. Find lines by a pattern in a 100 MB pipe: bed 30 ms, ripgrep 54 ms, Perl 243 ms, GNU sed 278 ms, FreeBSD 454 ms, uutils 543 ms, BusyBox 621 ms, toybox 1.3 s. Print one line: toybox 304 µs, bed 316 µs, BusyBox 487 µs, FreeBSD 867 µs, GNU sed 992 µs, uutils 1.0 ms, Perl 1.6 ms." width="760">
+  <img src="docs/numbers-light.svg" alt="Replace a word in 100 MB: bed 14 ms, bsed 14 ms, ripgrep 243 ms, uutils 268 ms, GNU sed 406 ms, FreeBSD 494 ms, Perl 498 ms, sd 710 ms. Replace a pattern in 100 MB: bed 30 ms, bsed 38 ms, ripgrep 202 ms, GNU sed 321 ms, Perl 371 ms, uutils 579 ms, sd 657 ms, BusyBox 876 ms. Print lines 100 to 200 of a small file: bed 309 µs, toybox 474 µs, bsed 584 µs, BusyBox 738 µs, FreeBSD 810 µs, uutils 886 µs, GNU sed 934 µs, Perl 1.4 ms. Edit 20 small files: bed 1.5 ms, bsed 1.8 ms, BusyBox 2.1 ms, FreeBSD 2.2 ms, sd 2.3 ms, GNU sed 2.4 ms, uutils 2.8 ms, Perl 3.3 ms. Find lines by a pattern in a 100 MB pipe: bed 41 ms, ripgrep 63 ms, Perl 262 ms, GNU sed 285 ms, FreeBSD 460 ms, uutils 567 ms, BusyBox 659 ms, bsed 661 ms. Print one line: toybox 246 µs, bed 281 µs, BusyBox 415 µs, bsed 582 µs, FreeBSD 729 µs, GNU sed 843 µs, uutils 866 µs, Perl 1.3 ms." width="760">
 </picture>
 
-Fastest in 58 of 63 tests, tied in 4, behind in 1. Behind are lines found by a pattern in a 61 MB pipe, where ripgrep is ahead. All files were in memory, not on a disk.
+Fastest in 38 of 63 tests, tied in 15, behind in 10. Behind are the start and an edit of one tiny file, where toybox is ahead by less than 0.1 ms, finding lines by a pattern in piped text with umlauts (ripgrep, bsed), and four where bsed leads by 5 to 20%. All files were in memory, not on a disk.
 
 [All tests](docs/numbers.md)
 
