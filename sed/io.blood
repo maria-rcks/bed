@@ -572,9 +572,12 @@ pub struct ChunkSource {
     /// A pipe or a terminal: its writer notices when reading stops early.
     live: bool,
     buf: std.bytes.Bytes,
+    large: bool = false,
     /// What messages call it.
     name: str = "stdin",
 }
+
+priv const LARGE_READ: u64 = 524_288u64
 
 /// Standard input as a streaming source.
 pub fn ChunkSource.open_stdin() -> ChunkSource {
@@ -604,7 +607,8 @@ pub fn ChunkSource.open_file(path: str) -> ChunkSource needs { std.sys.Fs } fail
 /// Appends one chunk read onto `s.buf` through `std.sys.Stdio` or `std.sys.Fs`; `0` is EOF.
 pub fn ChunkSource.read_more(mut s: ChunkSource) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
     if s.buf.len() > LONGEST { fail too_long() }
-    s.buf.reserve(IO_BUF_CAP)
+    // A file that has filled the buffer once is a large one, and is read in larger pieces.
+    s.buf.reserve(if s.large { LARGE_READ } else { IO_BUF_CAP })
     let got: u64 = try {
         if s.fd_slot.is_empty_linear() {
             std.sys.Stdio.read_in(mut s.buf)?
@@ -615,6 +619,7 @@ pub fn ChunkSource.read_more(mut s: ChunkSource) -> u64 needs { std.sys.Fs, std.
     } catch {
         std.sys.IoError { kind, .. } => fail SedError { msg: "read error on ${s.name}: ${original.words_for(kind)}", code: 4u8, reading: true },
     }
+    if !s.live && got >= IO_BUF_CAP { s.large = true }
     got
 }
 
