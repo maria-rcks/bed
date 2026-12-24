@@ -81,7 +81,8 @@ priv fn after_times(pat: [u8], from: u64, basic: bool, most: u64) -> Option<u64>
             i += 1u64
         } else { break }
     }
-    if !given[0] || (given[1] && numbers[1] < numbers[0]) { return .None }
+    // Nor `{0}`, which takes the thing before it out of the pattern again.
+    if !given[0] || (given[1] && numbers[1] < numbers[0]) || (numbers[0] == 0u64 && (k == 0u64 || (given[1] && numbers[1] == 0u64))) { return .None }
     if basic {
         if i + 1u64 >= pat.len || pat[i] != '\\' || pat[i + 1u64] != '}' { return .None }
         return .Some(i + 2u64)

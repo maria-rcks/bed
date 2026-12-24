@@ -20,7 +20,7 @@ for text, name in ((good, "ascii"), (mixed, "mixed")):
         same((x, y, name, "pipe"), run(OLD, ["-n", f"s/{x}.*{y}/<&>/p"], data=text), run(NEW, ["-n", f"s/{x}.*{y}/<&>/p"], data=text))
 # every pair of small patterns on whole and broken characters, in three locales
 T = "\u00e9\na\u00e9\n\u00e9a\na\u00e9b\n \u00e9 \nx\u00e9x\n\u00e9\u00e9\na \u00e9 b\n\u65e5\u672c\n".encode() + b"\xff\n\xc3\n\xa9a\n\xff\xfe\na\xffb\n"
-A = ["\\B","\\b","\\<","\\>","\\w","\\W",r"x*","a*","","\\s*","[a-z]*","[^a]*","[^a]",".",".*","b\\?","[[:alpha:]]","[[:alpha:]]*","[[:space:]]*","\\S","\\S*","^","$","\\w*","\\W*","[\u00e9]","\u00e9","\u00e9*","[^\u00e9]","\u00e9\\?","\\(a\\|\\)","a\\{0,1\\}","[[:punct:]]","[[:print:]]","[^[:print:]]","[^[:space:]]","[[:upper:]]","\\`","\\'", "\\(x*\\)", "\\(^\\|x\\)", "[[:digit:]]*", "\\(\\w\\)*", "\\n*", "[a-z]\\{0,2\\}", "[]a]*", "[^]a]*", "\\t*"]
+A = ["\\B","\\b","\\<","\\>","\\w","\\W",r"x*","a*","","\\s*","[a-z]*","[^a]*","[^a]",".",".*","b\\?","[[:alpha:]]","[[:alpha:]]*","[[:space:]]*","\\S","\\S*","^","$","\\w*","\\W*","[\u00e9]","\u00e9","\u00e9*","[^\u00e9]","\u00e9\\?","\\(a\\|\\)","a\\{0,1\\}","[[:punct:]]","[[:print:]]","[^[:print:]]","[^[:space:]]","[[:upper:]]","\\`","\\'", "\\(x*\\)", "\\(^\\|x\\)", "[[:digit:]]*", "\\(\\w\\)*", "\\n*", "[a-z]\\{0,2\\}", "[]a]*", "[^]a]*", "\\t*", "b\\{0\\}[^-Z]\\{0\\}", "x\\{0,0\\}", "[^-Z]*", "[^z]\\{0,1\\}"]
 for l in ("C", "C.UTF-8", "en_US.UTF-8"):
     for x, y in itertools.product(A, [""] + A):
         for s in (f"s/{x}{y}/X/g", f"s/{x}{y}/X/2", f"/{x}{y}/d", f"s/{x}{y}/<&>/gI"): same((s, l), run(OLD, [s], l, T), run(NEW, [s], l, T))

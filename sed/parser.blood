@@ -324,16 +324,16 @@ priv fn par_make_regex(mut st: ParState, pat: Vec<u8>, dialect: RegexDialect, fl
     .Some(id)
 }
 
-/// A search that goes on after an empty match: GNU steps one byte, even inside a character. Notes what
-/// pattern `k` needs for that.
+/// A search that goes on after an empty match: GNU steps one byte, even inside a character, or one
+/// character, depending on what it made of the pattern. So with a pattern that can match nothing only ASCII
+/// is certain.
 priv fn par_note_steps(mut st: ParState, k: u64) fails { SedError } {
     let cre: CompiledRegex = st.prog.regexes[k]
     if cre.engine is .Literal { .. } { return }
     if cre.engine is .Pcre { .. } { st.prog.reads_chars = true; return }
     let probe: RegexScratch = regex_scratch_empty()
     if !regex_is_match(cre, 0u64, b"", mut probe)? { return }
-    if st.utf8 { st.prog.any_byte = true }
-    if has_anchor(st.sources[k]) { st.prog.reads_chars = true } else { st.prog.regexes[k].steps_bytes = st.utf8 && glibc_reads_bytes(st.sources[k]) }
+    st.prog.reads_chars = true
 }
 
 /// Records what `pat` needs from the character set. A pattern with bytes outside ASCII is only
