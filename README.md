@@ -18,7 +18,7 @@ Fastest in 58 of 63 tests, tied in 4, behind in 1. Behind are lines found by a p
 
 ## Build
 
-You need Linux on x86-64 with a processor that has AVX2, [Blood](https://blood-lang.org) 0.0.20, clang 16 or newer, lld, and musl's static library (`musl-tools` on Debian and Ubuntu).
+You need Linux on x86-64 with a processor that has AVX2, [Blood](https://blood-lang.org) 0.0.22, clang 16 or newer, lld, and musl's static library (`musl-tools` on Debian and Ubuntu).
 
 ```sh
 ./build          # makes out/sed
@@ -41,6 +41,7 @@ These always go to the original:
 - a script with a mistake in it, or one that isn't written plainly, before any file is touched, and a file that can't be read
 - `^` and `$` anywhere but at the two ends of a pattern, `\b` and its relatives, `\1` inside a pattern, and `\1` in the text when a group is repeated or there is a choice
 - `//` without a pattern of its own beside it, and files over 2 GB
+- changes of case (`\U`, `\L`, `\u`, `\l`) with `-z`
 - `.` and `[^x]` in the C locale, and ranges such as `[a-z]` in locales other than C and C.UTF-8
 - `-i` on links, on files with access lists or other extended attributes, and on machines with SELinux
 - everything on macOS

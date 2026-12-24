@@ -318,6 +318,8 @@ priv fn par_make_regex(mut st: ParState, pat: Vec<u8>, dialect: RegexDialect, fl
     }
     par_note_pattern(mut st, pat, dialect, flags.icase)
     let cre: CompiledRegex = compile_sed_regex(pat, dialect, flags)?
+    // That engine stops after so many steps and says that nothing was found.
+    if cre.engine is .Pcre { .. } { st.prog.needs_original = true }
     let id: RegexId = RegexId { raw: st.prog.regexes.len().to_u32() }
     st.prog.regexes.push(move cre)
     st.sources.push(pat.clone())
@@ -691,6 +693,7 @@ priv fn par_subst(src: [u8], mut st: ParState, dialect: RegexDialect) -> Op fail
         let flags: RegexFlags = RegexFlags { icase, multiline, null_data: st.null_data, utf8: st.utf8 }
         par_note_pattern(mut st, pat, dialect, icase)
         let cre: CompiledRegex = compile_sed_regex(pat, dialect, flags)?
+        if cre.engine is .Pcre { .. } { st.prog.needs_original = true }
         if cre.num_groups < max_group {
             fail make_error("invalid reference on `s' command's RHS")
         }
@@ -1026,6 +1029,8 @@ priv fn parse_program(script_bytes: [u8], cfg: CliConfig) -> Program fails { Sed
     par_resolve_jumps(mut st0)?
     if st0.reuses { for k in 0u64..st0.prog.regexes.len() { par_note_steps(mut st0, k)? } }
     let ParState { prog, .. } = move st0
+    // GNU changes case only up to a NUL, and with `-z` `H`, `G` and `N` put one between two lines.
+    if prog.changes_case && cfg.sep is .Nul { prog.needs_original = true }
     if script_has_odd_escape(script_bytes) || ((prog.changes_case || prog.reads_chars) && beyond_ascii(script_bytes)) { prog.needs_original = true }
     // `s//\1/` takes the last pattern that was tried. If one of them has no such group, GNU may stop there.
     for s in prog.substs {
