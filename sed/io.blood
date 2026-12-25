@@ -577,7 +577,7 @@ pub struct ChunkSource {
     name: str = "stdin",
 }
 
-priv const LARGE_READ: u64 = 524_288u64
+priv const LARGE_READ: u64 = 131_072u64
 
 /// Standard input as a streaming source.
 pub fn ChunkSource.open_stdin() -> ChunkSource {

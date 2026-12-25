@@ -28,8 +28,7 @@ pub struct Remainder {
 /// The start of the first line in `data` that `guard` doesn't cover, or `data.len`.
 priv fn guard_reach(guard: Guard, data: [u8], sep: u8) -> u64 {
     if guard is .None { return data.len }
-    let odd: u64 = std.bytes.find_non_ascii(data, 0u64, data.len)
-    if odd < data.len && guard is .WellFormed { odd = find_lax_char(data, odd) }
+    let odd: u64 = if guard is .WellFormed { find_lax_char(data, 0u64) } else { std.bytes.find_non_ascii(data, 0u64, data.len) }
     if guard is .AsciiText && sep != 0u8 { odd = std.num.min(odd, std.bytes.find_byte(data, 0u64, data.len, 0u8)) }
     if odd >= data.len { data.len } else { fast_rfind_sep_after(data, 0u64, odd, sep) }
 }

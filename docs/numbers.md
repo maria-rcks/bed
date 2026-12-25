@@ -93,12 +93,20 @@ On a virtual machine with 16 cores of an AMD EPYC and 32 GB of memory, in a Debi
 
 Everything ran twice, and the tables show the mean of the two medians. Between the two runs the lead over the best other moved by 5% in a typical row, and by more than 27% in one row of ten. "Tied" (level in the table) means that the lead is under 5% in one of the runs, or that the two runs disagree about who leads.
 
-To repeat it, put the programs in a folder and run
+## Running the current benchmarks
+
+The current runner adds global capture replacement and a pipe filter that finds matches in both input sets. It uses grep, mawk and gawk from `/usr/bin` when available.
+
+The tables above predate these additions. New runs check the final newline too. Each JSON row retains individual times in milliseconds, peak RSS in MiB from a separate run, the arguments and input mode, exit codes and output hashes. A `!` marks a mismatch and excludes that result from the ranking.
+
+Use `sed` for the build under test. Add `sed-base` for an earlier build and `sed-compat` for the compatibility build. Both are excluded from the rival ranking. The runner checks stderr and writes stdout to temporary files in `/dev/shm` even during timing. Allow enough space for the largest output. It checks status and output length again on each run.
+
+Put the programs in a folder and run
 
 ```sh
 cc -O2 -static -o BIN/peak test/peak.c
-python3 test/climb.py BIN DATA OUT.json --tier tiny,mid,large,huge
-python3 test/climb.py BIN DATA SECOND.json --set second --tier tiny,mid,large
+uv run --no-project python test/climb.py BIN DATA OUT.json --tier tiny,mid,large,huge
+uv run --no-project python test/climb.py BIN DATA SECOND.json --set second --tier tiny,mid,large
 ```
 
 `BIN` holds `sed`, which is bed, and the rivals under the names in `test/climb.py`, `DATA` is a folder for about 6 GB of input.
