@@ -214,8 +214,7 @@ priv fn fast_chunk_line_filter(prog: Program, re: RegexId, action: FilterAction,
                 }
             },
             _ => {
-                // A fixed suffix needs only the separator check after each
-                // occurrence, including the implicit end of an unterminated line.
+                // Mode 5 is a case-sensitive literal anchored at the record end.
                 if prog.regexes[rid].trim_mode == 5u8 {
                     let suffix = prog.regexes[rid].trim_table.view_of()
                     if suffix.len > 0u64 && std.bytes.find_byte(suffix, 0u64, suffix.len, st.sep) == suffix.len {
@@ -388,33 +387,35 @@ priv fn fast_chunk_line_range(prog: Program, re1: RegexId, re2: RegexId, action:
 @overflow(wrap)
 priv fn fast_filter_literal_impl(needle: [u8], icase: bool, suffix: bool, is_del: bool, data: [u8], mut st: FastRun, mut stage: std.bytes.Bytes) -> bool {
     let sep: u8 = st.sep; let n: u64 = data.len; let m: u64 = needle.len
-    let lp: FastLitPair = if icase { FastLitPair {} } else { fast_lit_pair_new(needle) }
+    let lp: FastLitPair = if icase || suffix { FastLitPair {} } else { fast_lit_pair_new(needle) }
     let ip: FastIcasePair = if icase { fast_icase_pair_new(needle) } else { FastIcasePair {} }
-    let hit: u64 = fast_find_lit_or_icase(data, 0u64, needle, icase, lp, ip)
-    if hit >= n {
+    let emit_from: u64 = 0u64; let pend_s: u64 = 0u64; let pend_e: u64 = 0u64; let had: bool = false
+    let pos: u64 = 0u64
+    while n - pos >= m {
+        let ls: u64 = pos
+        let le: u64 = 0u64
+        if suffix {
+            // Only one candidate per record, even when occurrences overlap.
+            let end: u64 = std.bytes.find_byte(data, pos, n, sep)
+            le = if end < n { end + 1u64 } else { n }
+            if end - pos < m || !std.bytes.eq(data[end - m..end], needle) { pos = le; continue }
+        } else {
+            let hit: u64 = fast_find_lit_or_icase(data, pos, needle, icase, lp, ip)
+            if hit >= n { break }
+            ls = fast_line_begin_simd(data, hit, sep)
+            le = fast_line_end(data, hit + m, sep)
+        }
+        if !had && is_del { stage.reserve(n) }
+        fast_filter_record(data, ls, le, is_del, mut emit_from, mut pend_s, mut pend_e, mut had, mut stage)
+        pos = le
+    }
+    if !had {
         if is_del { st.pend = data[n - 1u64] != sep; return true }
         return false
     }
-    if is_del { stage.reserve(n) }
-    let emit_from: u64 = 0u64; let pend_s: u64 = 0u64; let pend_e: u64 = 0u64; let had: bool = false
-    let pos: u64 = 0u64
-    let starts: u64 = n - m + 1u64
-    while hit < n {
-        if suffix && hit + m < n && data[hit + m] != sep {
-            // The next occurrence can overlap this one.
-            hit = fast_find_lit_or_icase(data, hit + 1u64, needle, icase, lp, ip)
-            continue
-        }
-        let ls: u64 = fast_line_begin_simd(data, hit, sep)
-        let le: u64 = fast_line_end(data, hit + m, sep)
-        fast_filter_record(data, ls, le, is_del, mut emit_from, mut pend_s, mut pend_e, mut had, mut stage)
-        pos = le
-        if pos >= starts { break }
-        hit = fast_find_lit_or_icase(data, pos, needle, icase, lp, ip)
-    }
     if is_del {
         if emit_from < n { stage.push_bytes(data[emit_from..n]) }
-    } else if had {
+    } else {
         stage.push_bytes(data[pend_s..pend_e])
     }
     let sl: u64 = stage.len()
