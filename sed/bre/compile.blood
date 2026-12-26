@@ -469,10 +469,24 @@ priv fn compile_sed_regex(raw_pat: [u8], dialect: RegexDialect, flags: RegexFlag
             prefilter_lit: pivot_prefilter,
         }
     }
+    // The DFA already gives the whole span. For two runs separated by a
+    // byte in neither class, the captures have just one possible boundary.
+    let cap_pair: Option<(u64, u8)> = .None
+    if tr.groups == 2u8 && !flags.icase && !flags.multiline {
+        let prefix: u64 = 0u64
+        while prefix < raw_pat.len && is_plain_ascii_lit(raw_pat[prefix]) { prefix += 1u64 }
+        if prefix > 0u64 && prefix < raw_pat.len {
+            let tail = detect_pivot_pair(raw_pat[prefix..raw_pat.len], dialect, flags.utf8)
+            if tail.has && tail.left_group == 1u8 && tail.right_group == 2u8
+                && (!flags.utf8 || (table_is_ascii(tail.left_table) && table_is_ascii(tail.right_table))) {
+                cap_pair = .Some((prefix, tail.pivot))
+            }
+        }
+    }
     // When the regex has capture groups, also compile an end-anchored Pike twin `(?:...)z` so
     // POSIX leftmost-longest DFA matches whose alternation arm differs from leftmost-first Pike
     // (e.g. `(a|ab)` on `ab`) still resolve every capture group against the exact DFA span.
-    let pike_end: Option<regex.Pike> = if tr.groups > 0u8 {
+    let pike_end: Option<regex.Pike> = if tr.groups > 0u8 && cap_pair is .None {
         let end_pat: str = ""
         push_regex_flags(mut end_pat, flags, lf_multiline, nul_multiline)
         end_pat.push("(?:")
@@ -540,6 +554,7 @@ priv fn compile_sed_regex(raw_pat: [u8], dialect: RegexDialect, flags: RegexFlag
         anchored_end: tr.anchored_end,
         prefilter_lit: prefilter,
         cap1_wrap,
+        cap_pair,
         exact_prefix_lit,
         gap_lit,
         trim_mode,

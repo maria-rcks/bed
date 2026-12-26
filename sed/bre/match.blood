@@ -364,6 +364,17 @@ priv fn regex_captures_for_span(re: CompiledRegex, re_idx: u64, hay: [u8], sp: r
             return caps
         }
     }
+    if re.cap_pair is .Some((prefix, pivot)) && sp.hi - sp.lo >= prefix + 3u64 {
+        let start: u64 = sp.lo + prefix
+        let mid: u64 = std.bytes.find_byte(hay, start, sp.hi, pivot)
+        if mid > start && mid + 1u64 < sp.hi {
+            let caps: MatchCaps = MatchCaps {}
+            set_whole_caps(mut caps, sp)
+            caps.starts[1] = start; caps.ends[1] = mid; caps.present[1] = true
+            caps.starts[2] = mid + 1u64; caps.ends[2] = sp.hi; caps.present[2] = true
+            return caps
+        }
+    }
     let caps: MatchCaps = regex_captures_at(re, re_idx, hay, sp.lo, mut sc)?
     if caps.matched && caps.present[0] && caps.starts[0] == sp.lo && caps.ends[0] == sp.hi {
         return caps
@@ -519,6 +530,18 @@ priv fn has_lax_char(s: [u8]) -> bool {
 /// Where the first such character at or after `from` starts, or `s.len`.
 priv fn find_lax_char(s: [u8], from: u64) -> u64 {
     let i: u64 = from
+    // Only ED and F4..FD can start a sequence that lax_char_len accepts.
+    // Check candidates against the entire slice, even across vector boundaries.
+    while s.len - i >= 32u64 {
+        let bytes = std.simd.u8x32.load(s, i)
+        let candidates: u32 = ((bytes == 237u8) | (bytes >= 244u8)).bitmask()
+        while candidates != 0u32 {
+            let at: u64 = i + candidates.trailing_zeros().to_u64()
+            if lax_char_len(s, at) > 0u64 { return at }
+            candidates &= candidates - 1u32
+        }
+        i += 32u64
+    }
     while i < s.len {
         if s[i] >= 237u8 && lax_char_len(s, i) > 0u64 { return i }
         i += 1u64

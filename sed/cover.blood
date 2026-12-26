@@ -306,9 +306,9 @@ priv fn has_range(pat: [u8]) -> bool {
 }
 
 /// Whether every option in `cfg` is one this program has proven equal.
-priv fn options_covered(cfg: CliConfig) -> bool {
+priv fn options_covered(cfg: CliConfig, compat: bool) -> bool {
     if cfg.posix || cfg.buffering is .Unbuffered || cfg.line_wrap != 70u64 { return false }
-    for s in cfg.scripts { if s is .File { .. } { return false } }
+    if compat { for s in cfg.scripts { if s is .File { .. } { return false } } }
     true
 }
 

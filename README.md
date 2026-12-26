@@ -3,9 +3,11 @@
   <img src="logo/wordmark-light.svg" alt="bed" height="56">
 </picture>
 
-`sed` for Linux, written in [Blood](https://blood-lang.org) and built on Anomaly's [`bsed`](https://github.com/anomalyco/blood): the same output, exit codes and files as GNU sed 4.9, in less time. Calls that it isn't sure about go to the original.
+`sed` for Linux, written in [Blood](https://blood-lang.org) and built on Anomaly's [`bsed`](https://github.com/anomalyco/blood): the same output, exit codes and files as GNU sed 4.9, in less time. The default build sends calls it cannot handle to the original.
 
 ## How much faster
+
+These figures describe the earlier compatibility build.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
@@ -18,9 +20,10 @@ Fastest in 38 of 63 tests, tied in 15, behind in 10. Behind are the start and on
 
 ```sh
 ./build        # needs Blood 0.0.22, clang 16 or newer, lld and musl-tools; makes out/sed
+./build --standalone  # makes out/standalone/sed
 ```
 
-Put it in a folder that comes first on `PATH`, and leave the original in `/usr/bin`. It runs on x86-64 with AVX2.
+Both builds need x86-64 with AVX2. Keep GNU sed 4.9 in `/usr/bin` for the default build. The standalone build runs without sed and supports a subset of its language. See the [limitations](docs/guide.md#standalone).
 
 [In detail](docs/guide.md)
 

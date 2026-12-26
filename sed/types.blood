@@ -166,6 +166,8 @@ pub struct CompiledRegex {
     anchored_end: bool,
     prefilter_lit: std.bytes.Bytes,
     cap1_wrap: Option<(u64, u64)> = .None,
+    /// Literal prefix length and separator for prefix([class]+)sep([class]+).
+    cap_pair: Option<(u64, u8)> = .None,
     exact_prefix_lit: bool = false,
     /// The whole pattern is `prefilter_lit`, then `.*`, then this. Empty when it is anything else.
     gap_lit: std.bytes.Bytes = std.bytes.Bytes.new(),

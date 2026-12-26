@@ -9,7 +9,7 @@ You need Linux on x86-64 with a processor that has AVX2, [Blood](https://blood-l
 test/run.sh      # compares it with /usr/bin/sed, which should be GNU sed 4.9
 ```
 
-Keep the original installed. bed looks for it in `/usr/bin` and a few other usual folders, or at the absolute path in `BLOOD_SED_ORIGINAL`. With `BLOOD_TOOLS_OFF=1` every call goes to the original.
+For the default build, keep the original installed. bed looks for it in `/usr/bin` and a few other usual folders, or at the absolute path in `BLOOD_SED_ORIGINAL`. With `BLOOD_TOOLS_OFF=1` every call goes to the original.
 
 ## What it does itself
 
@@ -35,3 +35,11 @@ These always go to the original:
 `test/run.sh` compares both programs on random scripts and text, on broken scripts, on edits that are killed or run out of space, and on streams that change hands half way.
 
 Of GNU sed's own suite 61 tests can run in our setup, and bed passes all of them, as GNU sed does. `test/gnu_suite.sh` fetches the suite and runs it. `test/alone.sh` checks what happens without an original; it changes `/usr/bin`, so run it only in a throwaway container.
+
+## Standalone
+
+Run `./build --standalone` for `out/standalone/sed`. This build never invokes the original sed. It ignores `BLOOD_TOOLS_OFF` and `BLOOD_SED_ORIGINAL`.
+
+Use `LC_ALL=C` for bytes or `LC_ALL=C.UTF-8` for UTF-8. For example, try `printf 'one two\n' | LC_ALL=C out/standalone/sed 's/two/three/'`. Scripts from `-f` go through the same checks as inline scripts.
+
+Unsupported scripts, options such as `--posix`, locale-dependent ranges and unsafe in-place edits can fail with status 1. Some character checks run as the input arrives. A failing command can already have printed earlier records. Check the exit status before using the output.

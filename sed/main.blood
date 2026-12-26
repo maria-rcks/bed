@@ -6,9 +6,9 @@ namespace sed
 pub const VERSION_TRIPLE: str = "0.1.0";
 
 /// The `--version` line, derived from [[VERSION_TRIPLE]].
-pub const VERSION: str = "bsed ${VERSION_TRIPLE}";
+pub const VERSION: str = "bed ${VERSION_TRIPLE} (standalone)";
 
-pub const HELP_TEXT: str = "usage: bsed [OPTION]... [SCRIPT] [FILE]...\nInterpret a script of editing commands for each FILE.\n\n  -n, --quiet, --silent           suppress automatic printing of pattern space\n  -e SCRIPT, --expression=SCRIPT  add SCRIPT to the program\n  -f FILE, --file=FILE            add the script read from FILE to the program\n  -E, -r, --regexp-extended       use extended regular expressions\n  -i[SUFFIX], --in-place[=SUFFIX]  edit files in place, backing up with SUFFIX\n  -s, --separate                  treat each FILE as a separate stream\n  -z, --null-data                 separate lines with NUL bytes\n  -u, --unbuffered                flush output after every line\n  -l N, --line-length=N           wrap the l command at N characters (default 70)\n      --posix                     disable GNU extensions\n      --help                      show this help and exit\n      --version                   show the version and exit\n\nIf no -e or -f is given, the first operand is the script. With no FILE, or\nwhen FILE is -, read standard input.\n"
+pub const HELP_TEXT: str = "usage: bed [OPTION]... [SCRIPT] [FILE]...\nInterpret a script of editing commands for each FILE.\n\n  -n, --quiet, --silent           suppress automatic printing of pattern space\n  -e SCRIPT, --expression=SCRIPT  add SCRIPT to the program\n  -f FILE, --file=FILE            add the script read from FILE to the program\n  -E, -r, --regexp-extended       use extended regular expressions\n  -i[SUFFIX], --in-place[=SUFFIX]  edit files in place, backing up with SUFFIX\n  -s, --separate                  treat each FILE as a separate stream\n  -z, --null-data                 separate lines with NUL bytes\n      --help                      show this help and exit\n      --version                   show the version and exit\n\nIf no -e or -f is given, the first operand is the script. With no FILE, or\nwhen FILE is -, read standard input.\n"
 
 /// Copies a byte view into a fresh `Bytes` owner.
 priv fn bytes_own(v: [u8]) -> std.bytes.Bytes {
@@ -318,9 +318,9 @@ priv struct Covered {
     priv prog: Program,
 }
 
-/// The parsed call when this program answers it, or `.None` for the original. Reads no input and
-/// writes nothing, so the original can still start from scratch.
-priv fn plan_call(args: Vec<std.bytes.Bytes>) -> Option<Covered> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, original.HostSys } {
+/// Parse before making edits. Only the standalone entry accepts a script
+/// from a file, as reading it may consume a pipe that cannot be replayed.
+priv fn plan_call(args: Vec<std.bytes.Bytes>, compat: bool) -> Option<Covered> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, original.HostSys } {
     if !(std.os.target() is .Linux) { return .None }
     if std.sys.Env.var("POSIXLY_CORRECT") is .Some(_) { return .None }
     let mode: CharMode = char_mode()
@@ -329,7 +329,7 @@ priv fn plan_call(args: Vec<std.bytes.Bytes>) -> Option<Covered> needs { std.sys
         let outcome: CliOutcome = parse_cli_raw(args, false)?
         if !(outcome.kind is .Run) { return .None }
         let CliOutcome { cfg, .. } = move outcome
-        if !options_covered(cfg) { return .None }
+        if !options_covered(cfg, compat) { return .None }
         cfg.utf8 = mode is .Utf8
         cfg.plain_order = plain_order()
         let written: std.bytes.Bytes = load_script_bytes(cfg.scripts)?
@@ -340,9 +340,16 @@ priv fn plan_call(args: Vec<std.bytes.Bytes>) -> Option<Covered> needs { std.sys
         .Some(Covered { cfg: move cfg, prog: move prog })
     } catch { SedError { .. } => .None }
     let .Some(call) = move parsed else { return .None }
+    // A literal on either side of .* fixes byte boundaries in the C locale.
+    // In UTF-8 only use this for yes/no filters. On malformed input GNU may
+    // extend a replacement past a broken character after the first match.
+    if call.prog.any_byte && call.prog.regexes.len() == 1u64 && call.prog.regexes[0].gap_lit.len() > 0u64
+        && (mode is .Bytes || call.prog.fast_plan is .LineFilter) {
+        call.prog.any_byte = false
+    }
     call.prog.guard = guard_for(call.prog, call.cfg, mode)
     // Nobody could go on half way then, so the whole input is looked at before the first byte goes out.
-    if !(call.prog.guard is .None) && !original.is_there("sed", "BLOOD_SED_ORIGINAL") { call.prog.guard = .None }
+    if compat && !(call.prog.guard is .None) && !original.is_there("sed", "BLOOD_SED_ORIGINAL") { call.prog.guard = .None }
     if !commands_covered(call.prog) || !inputs_covered(call.prog, call.cfg, mode) || !edits_covered(call.prog, call.cfg) { return .None }
     // Only the instruction loop knows how much input a `q` leaves behind.
     if has_quit(call.prog) { call.prog.fast_plan = .None };
@@ -350,11 +357,11 @@ priv fn plan_call(args: Vec<std.bytes.Bytes>) -> Option<Covered> needs { std.sys
 }
 
 /// Runs a covered call and answers its exit status.
-priv fn run_call(move call: Covered) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, SedHost, std.os.Libc, original.HostSys } {
+priv fn run_call(move call: Covered, compat: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, SedHost, std.os.Libc, original.HostSys } {
     if call.cfg.in_place is .Some(suffix) {
         return try { edit_all(call.prog, call.cfg, suffix)? } catch { e => complain(e) }
     }
-    if !(call.prog.guard is .None) && call.cfg.files.len() == 1u64 && call.cfg.files[0] != "-" {
+    if compat && !(call.prog.guard is .None) && call.cfg.files.len() == 1u64 && call.cfg.files[0] != "-" {
         // The original may have to go on in this very file, so it is opened once, as standard input.
         if !original.open_as_stdin(call.cfg.files[0]) { return original.run("sed", "BLOOD_SED_ORIGINAL", std.os.args_bytes()) }
         call.cfg.input_name = call.cfg.files[0].clone()
@@ -377,7 +384,12 @@ priv fn run_call(move call: Covered) -> u8 needs { std.sys.Env, std.sys.Fs, std.
         }
     }
     out.close_quiet()
-    if res is .Ok(_) { if move left is .Some(rest) { return finish_with_original(call.cfg, move rest) } }
+    if res is .Ok(_) {
+        if move left is .Some(rest) {
+            if !compat { return complain(make_error_code("unsupported character in input", 1u8)) }
+            return finish_with_original(call.cfg, move rest)
+        }
+    }
     match res {
         .Ok(sr) => {
             if sr.unread > 0u64 {
@@ -404,9 +416,24 @@ pub fn main() -> u8 {
         original.HostSys.when_empty(b"sed: memory exhausted\n\x00", 1i32)
         let args: Vec<std.bytes.Bytes> = std.os.args_bytes()
         if original.switched_off() { return original.run("sed", "BLOOD_SED_ORIGINAL", args) }
-        match move plan_call(args) {
-            .Some(call) => provide { SystemSedHost } { run_call(move call) },
+        match move plan_call(args, true) {
+            .Some(call) => provide { SystemSedHost } { run_call(move call, true) },
             .None => original.run("sed", "BLOOD_SED_ORIGINAL", args),
         }
+    }
+}
+
+/// Keep the same edit and script checks without searching for another sed.
+/// Guarded streams stop before the first record we cannot interpret.
+pub fn standalone() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, original.HostSys, std.sys.Process } {
+    original.HostSys.when_empty(b"sed: memory exhausted\n\x00", 1i32)
+    let args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+    if args.len() == 1u64 {
+        if std.bytes.eq(args[0].view_of(), b"--version") { return try { std.sys.Stdio.write_out("${VERSION}\n")?; 0u8 } catch { std.sys.IoError { .. } => 4u8 } }
+        if std.bytes.eq(args[0].view_of(), b"--help") { return try { std.sys.Stdio.write_out(HELP_TEXT)?; 0u8 } catch { std.sys.IoError { .. } => 4u8 } }
+    }
+    match move plan_call(args, false) {
+        .Some(call) => provide { SystemSedHost } { run_call(move call, false) },
+        .None => complain(make_error_code("invalid or unsupported standalone invocation", 1u8)),
     }
 }
