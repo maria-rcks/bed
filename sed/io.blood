@@ -918,6 +918,18 @@ pub fn LineReader.at_last(mut r: LineReader) -> bool needs { std.sys.Fs, std.sys
         let _ = r.refill()?
     }
     if r.mode is .Separate || r.cur_file + 1u64 >= r.files.len() { return true }
+    // With -u, even across empty files, $ needs just one byte. Leave it in the
+    // reader for the next cycle instead of taking a whole record before a possible q.
+    if r.read_block == 1u64 {
+        while r.cur_file + 1u64 < r.files.len() {
+            r.close_current()
+            r.cur_file += 1u64
+            if !r.open_current() { return true }
+            let _ = r.refill()?
+            if r.buf.len() > 0u64 { return false }
+        }
+        return true
+    }
     !r.fill_pending(true)?.has_line
 }
 

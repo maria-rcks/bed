@@ -17,7 +17,7 @@ Before it reads anything, bed decides whether it covers a call. If not, the proc
 
 With `-u` on standard input, a single regular file or a named pipe, bed reads one byte at a time and flushes output before waiting for more. After `sed -u '1q'`, the next reader of the pipe starts at the second line.
 
-With `-us`, bed also handles multiple readable regular files. Line numbers and address ranges restart at each file. A `q` ends the whole run. Scripts using hold space or a reused pattern go to the original for these calls.
+With multiple readable regular files, `-u` counts lines and matches ranges across files. The `$` address selects the last line of the last nonempty file. Adding `-s` restarts numbering and ranges at each file and makes `$` match each file's last line. In both modes, `q` ends the whole run. Scripts using hold space or a reused pattern go to the original for these calls.
 
 An edit with `-i` writes a new file beside the old one and renames it. With `-i.bak`, bed first moves the input to its backup name, replacing any previous backup. If installing the new file fails, bed checks the backup's device and inode and tries to move it back without overwriting a newly created target. It reports the result and exits 4. If recovery fails, check the backup path in the diagnostic.
 
@@ -28,7 +28,7 @@ In a UTF-8 locale, `\w`, letter classes and case changes are certain only on ASC
 These always go to the original:
 
 - `w`, `e`, `r`, `R`, `l`, `-f`, `--posix`, and escapes such as `\x41`
-- `-u` with `-i`, patterns that need a character check, or multiple inputs unless `-s` is set and all inputs are regular files
+- `-u` with `-i`, patterns that need a character check, or multiple inputs unless all are regular files
 - a script with a mistake in it, or one that isn't written plainly, before any file is touched, and a file that can't be read
 - `^` and `$` anywhere but at the two ends of a pattern, `\b` and its relatives, `\1` inside a pattern, and `\1` in the text when a group is repeated or there is a choice
 - `//` without a pattern of its own beside it, and files over 2 GB
