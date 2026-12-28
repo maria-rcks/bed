@@ -400,7 +400,7 @@ priv fn inputs_covered(prog: Program, cfg: CliConfig, mode: CharMode) -> bool ne
         if ins.op is .FileName {
             if cfg.in_place is .Some(_) || (cfg.files.len() > 1u64 && cfg.mode is .Combined) { return false }
             for cmd in prog.instrs {
-                if !(cmd.op is .FileName | .Quit { .. } | .QuitSilent { .. }) { return false }
+                if !(cmd.op is .FileName | .Print | .Quit { .. } | .QuitSilent { .. }) { return false }
                 if !(cmd.addr.spec is .Any | .One { addr: .Line { .. } }) { return false }
             }
             regular_only = true
