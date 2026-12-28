@@ -886,7 +886,7 @@ priv fn par_command(src: [u8], mut st: ParState, cmd: u8, dialect: RegexDialect,
     if cmd == 'G' { return .Some(Op.GetAppend) }
     if cmd == 'x' { return .Some(Op.Exchange) }
     if cmd == '=' { return .Some(Op.LineNum) }
-    if cmd == 'F' { st.prog.needs_original = true; return .Some(Op.FileName) }
+    if cmd == 'F' { return .Some(Op.FileName) }
     if cmd == 'z' { return .Some(Op.ClearPS) }
     let cs: str = par_byte_str(cmd)
     fail make_error("unknown command: `$cs'")

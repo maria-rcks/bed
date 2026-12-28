@@ -78,7 +78,7 @@ with tempfile.TemporaryDirectory() as folder:
     with open(path, "wb") as f: f.write(b"first\nsecond\nlast")
     empty = os.path.join(folder, "empty")
     open(empty, "wb").close()
-    other = os.path.join(folder, "other")
+    other = os.path.join(folder, "other file α")
     with open(other, "wb") as f: f.write(b"one\ntwo\nthree\n")
     for args in (["-u", "1q7"], ["--unbuffered", "s/s/S/g"], ["-un", "N;P;Q3"],
                  ["-u", "-s", "2q7"], ["--unbuffered", "--separate", "-n", "=;$p"],
@@ -101,7 +101,10 @@ with tempfile.TemporaryDirectory() as folder:
                  ["-u", "H;G;2q7", other], ["-us", "G;h;$!d", other],
                  ["-un", "/t/s//bar/p", other, empty], ["-usn", "/t/s//bar/p", other, empty],
                  ["-un", "/t/s//bar/p;4q7", other, empty], ["-usn", "/t/s//bar/p;2q7", other],
-                 ["-un", "/one/s//1/p;/first/s//2/p", other, empty]):
+                 ["-un", "/one/s//1/p;/first/s//2/p", other, empty],
+                 ["-sn", "1F", other, empty], ["-usn", "1F", empty, other],
+                 ["-snz", "1F", other, empty], ["-usn", "1F;2q7", other],
+                 ["-sn", "1F;1Q3", empty, other]):
         results = []
         for binary in (OLD, NEW):
             p = start(binary, [*args, path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -112,7 +115,7 @@ with tempfile.TemporaryDirectory() as folder:
     # Without a writer, even a speculative open would hang before fallback.
     for args in (["-u", "s/./x/"], ["-ui", "1q"], ["-u", "p", path],
                  ["-us", "s/./x/"], ["-usi", "1q"], ["-us", "p", path],
-                 ["-un", "/first/s//x/p", path]):
+                 ["-un", "/first/s//x/p", path], ["-sn", "1F", path], ["-usn", "1F", path]):
         p = start(NEW, [*args, fifo], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             if p.communicate(timeout=5)[0] or p.returncode != 127:
@@ -125,6 +128,9 @@ with tempfile.TemporaryDirectory() as folder:
                  ["-u", "p;s//x/", path, other], ["-us", "/first/!s//x/", path, other],
                  ["-u", "/first/Is//x/", path, other], ["-un", "/first/s//x/p", path, "-"],
                  ["-u", "x", path, path + ".missing"],
+                 ["-sn", "$F", path, other], ["-n", "1F", path, other],
+                 ["-sn", "1F", path, "-"], ["-sn", "1F", path, path + ".missing"],
+                 ["-i.bak", "1F", path, other],
                  ["-u", "p", path, "-"], ["-usi.bak", "d", path, other]):
         p = start(NEW, args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if p.communicate(timeout=5)[0] or p.returncode != 127:

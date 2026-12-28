@@ -21,6 +21,8 @@ With multiple readable regular files, `-u` counts lines and matches ranges acros
 
 In `sed -un '/foo/s//bar/p' a b`, the substitution reuses its own address pattern, `foo`. If the pattern depends on an earlier command or file, bed hands the script to the original before reading input.
 
+`sed -sn '1F' a b` prints the name of each nonempty file as supplied. For multiple regular files with `-s`, bed handles `F` with optional `q` or `Q` and line-number addresses. Other uses of `F` go to the original.
+
 An edit with `-i` writes a new file beside the old one and renames it. With `-i.bak`, bed first moves the input to its backup name, replacing any previous backup. If installing the new file fails, bed checks the backup's device and inode and tries to move it back without overwriting a newly created target. It reports the result and exits 4. If recovery fails, check the backup path in the diagnostic.
 
 The two moves are separate. An interruption between them can leave the input only at the backup path. The backup check cannot prevent another writer from changing it immediately afterwards. There is no power-loss guarantee.

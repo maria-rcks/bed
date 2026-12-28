@@ -393,22 +393,33 @@ priv fn inputs_covered(prog: Program, cfg: CliConfig, mode: CharMode) -> bool ne
     let stdin_used: bool = cfg.files.len() == 0u64
     for f in cfg.files { if f == "-" { stdin_used = true } }
     // Unbuffered multi-file calls require regular files, with or without -s.
-    let unbuffered_files: bool = cfg.buffering is .Unbuffered && cfg.files.len() > 1u64
-    if unbuffered_files && stdin_used { return false }
+    let regular_only: bool = cfg.buffering is .Unbuffered && cfg.files.len() > 1u64
+    // GNU can name the next file after lookahead. Only print names when each
+    // file is separate and the script never needs to inspect the next record.
+    for ins in prog.instrs {
+        if ins.op is .FileName {
+            if cfg.files.len() < 2u64 || cfg.mode is .Combined || cfg.in_place is .Some(_) { return false }
+            for cmd in prog.instrs {
+                if !(cmd.op is .FileName | .Quit { .. } | .QuitSilent { .. }) { return false }
+                if !(cmd.addr.spec is .Any | .One { addr: .Line { .. } }) { return false }
+            }
+            regular_only = true
+            break
+        }
+    }
+    if regular_only && stdin_used { return false }
     if stdin_used {
         if need_clean || !original.stdin_readable() || !original.at_ease(true, false) { return false }
         if !(prog.guard is .None) && !original.room_for_pipe() { return false }
         if has_quit(prog) && cfg.files.len() > 1u64 { return false }
     }
-    // GNU names the next file as soon as `$` has looked into it.
-    if cfg.files.len() > 1u64 { for ins in prog.instrs { if ins.op is .FileName { return false } } }
     let data: std.bytes.Bytes = std.bytes.Bytes.new()
     for f in cfg.files {
         if f == "-" { continue }
         let st: std.sys.Stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(f))? } catch { std.sys.IoError { .. } => return false }
         if st.kind is .Dir || st.len > LONGEST { return false }
         if !(st.kind is .File) {
-            if unbuffered_files { return false }
+            if regular_only { return false }
             if cfg.buffering is .Unbuffered {
                 let facts: original.FileFacts = try { original.facts_of_path(f)? } catch { std.os.Errno { .. } => return false }
                 if (facts.mode & 0o170000u32) != 0o010000u32 { return false }
