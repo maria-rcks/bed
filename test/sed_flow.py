@@ -1,7 +1,7 @@
 """How output flows: old beside new. sed_flow.py OLD NEW
 Checks what has come out of a live pipe at a given moment, and how often a reader that leaves
 early ends sed with SIGPIPE. Both programs are started under the name `sed`."""
-import os, select, subprocess, sys, tempfile, time, concurrent.futures as cf
+import os, select, shutil, subprocess, sys, tempfile, time, concurrent.futures as cf
 
 OLD, NEW = sys.argv[1:3]
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
@@ -132,6 +132,23 @@ with tempfile.TemporaryDirectory() as folder:
         if results[0] != results[1]: bad += 1; print("UNBUFFERED FILE", args, results)
     fifo = os.path.join(folder, "pipe")
     os.mkfifo(fifo)
+    # Preflight must not open an input before a later refusal or a file skipped by q.
+    if trace := shutil.which("strace"):
+        log = os.path.join(folder, "opens")
+        for args, code, output, count in (
+            (["-n", "-e", "F", "-e", "1q", "input", "empty"], 0, b"input\n", 1),
+            (["-un", "/first/F;1q7", "input", "empty"], 7, b"input\n", 1),
+            (["-un", "1q", "input", "empty"], 0, b"", 1),
+            (["-n", "F", "input", "missing"], 127, b"", 0),
+            (["-un", "/first/F", "input", "pipe"], 127, b"", 0),
+        ):
+            r = subprocess.run([trace, "-qq", "-e", "trace=open,openat", "-o", log,
+                                os.path.abspath(NEW), *args], cwd=folder, env=ENV,
+                               capture_output=True, timeout=5)
+            with open(log) as f: opens = f.read()
+            if (r.returncode != code or r.stdout != output or opens.count('"input"') != count
+                    or '"empty"' in opens or '"pipe"' in opens):
+                bad += 1; print("INPUT OPENS", args, r.returncode, opens)
     # Without a writer, even a speculative open would hang before fallback.
     for args in (["-u", "s/./x/"], ["-ui", "1q"], ["-u", "p", path],
                  ["-us", "s/./x/"], ["-usi", "1q"], ["-us", "p", path],
