@@ -407,7 +407,8 @@ priv fn inputs_covered(prog: Program, cfg: CliConfig, mode: CharMode) -> bool ne
             break
         }
     }
-    if regular_only && stdin_used { return false }
+    // F names a lone standard input "-" whether implicit or explicit.
+    if regular_only && stdin_used && cfg.files.len() > 1u64 { return false }
     if stdin_used {
         if need_clean || !original.stdin_readable() || !original.at_ease(true, false) { return false }
         if !(prog.guard is .None) && !original.room_for_pipe() { return false }

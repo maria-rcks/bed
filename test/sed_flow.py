@@ -56,7 +56,9 @@ print("early stops", n)
 ENV["BLOOD_SED_ORIGINAL"] = "/dev/null/sed"
 for args in (["-u", "1q7"], ["-un", "/2/{p;q}"], ["--unbuffered", "N;Q3", "-"],
              ["-u", "$!q"], ["-uz", "1q"], ["-u", "s/1/x/;2q"],
-             ["-us", "1q7"], ["-u", "-s", "$!q3", "-"], ["-usn", "=;$p"], ["-usz", "1q"]):
+             ["-us", "1q7"], ["-u", "-s", "$!q3", "-"], ["-usn", "=;$p"], ["-usz", "1q"],
+             ["-n", "1F;1q"], ["-n", "1F;1q", "-"], ["-un", "1F;1q7"],
+             ["-unz", "1F;1Q3", "-"], ["-nz", "F;p"], ["-usn", "1F", "-"]):
     for data in (b"1\n2\n3\n", b"1\0two\0three", b"last", b""):
         a, b = left_in_pipe(OLD, args, data), left_in_pipe(NEW, args, data)
         if a != b: bad += 1; print("UNBUFFERED", args, data, a, b)
@@ -178,8 +180,8 @@ with tempfile.TemporaryDirectory() as folder:
                  ["-n", "1F", path, "-"], ["-un", "F;p", path, path + ".missing"],
                  ["-sn", "1F", path, "-"], ["-sn", "1F", path, path + ".missing"],
                  ["-i.bak", "1F", path, other], ["-i.bak", "1F", path],
-                 ["-n", "$F", path], ["-un", "1F", "-"], ["-n", "1F"],
-                 ["-n", "p;$F", path], ["-n", "F;p", "-"], ["-i.bak", "1F;1p", path],
+                 ["-n", "$F", path], ["-un", "$F", "-"], ["-n", "1F", "-", "-"],
+                 ["-n", "p;$F", path], ["-n", "F;N", "-"], ["-i.bak", "1F;1p", path],
                  ["-n", "/first/F;//p", path], ["-n", "/first/F;$p", path, other],
                  ["-n", "/first/,/last/F", path], ["-n", "/./F", path],
                  ["-i.bak", "/first/F", path], ["-un", "/first/F", path, "-"],
