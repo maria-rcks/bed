@@ -116,7 +116,11 @@ with tempfile.TemporaryDirectory() as folder:
                  ["-sn", "1F;1Q3", empty, other],
                  ["-n", "F;p"], ["-n", "1F;1p"], ["-un", "p;F"], ["-un", "1p;1F"],
                  ["-sn", "1F;1p", spelled, empty], ["-usn", "p;F", empty, spelled],
-                 ["-snz", "F;p", nul, empty], ["-usnz", "p;F", nul, empty]):
+                 ["-snz", "F;p", nul, empty], ["-usnz", "p;F", nul, empty],
+                 ["-n", "1F", spelled], ["-un", "1F", empty, spelled],
+                 ["-n", "3F;4F;4p", spelled, empty], ["-un", "=;F;p", spelled, empty],
+                 ["-n", "F;p", path, empty, spelled], ["-unz", "p;F;=", nul, empty],
+                 ["-un", "4F;4q7", spelled, empty]):
         results = []
         for binary in (OLD, NEW):
             p = start(binary, [*args, path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -128,7 +132,7 @@ with tempfile.TemporaryDirectory() as folder:
     for args in (["-u", "s/./x/"], ["-ui", "1q"], ["-u", "p", path],
                  ["-us", "s/./x/"], ["-usi", "1q"], ["-us", "p", path],
                  ["-un", "/first/s//x/p", path], ["-sn", "1F", path], ["-usn", "1F", path],
-                 ["-n", "1F"], ["-un", "1F"], ["-un", "F;p"]):
+                 ["-n", "1F"], ["-un", "1F"], ["-un", "F;p"], ["-n", "F;p", path]):
         p = start(NEW, [*args, fifo], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             if p.communicate(timeout=5)[0] or p.returncode != 127:
@@ -141,7 +145,8 @@ with tempfile.TemporaryDirectory() as folder:
                  ["-u", "p;s//x/", path, other], ["-us", "/first/!s//x/", path, other],
                  ["-u", "/first/Is//x/", path, other], ["-un", "/first/s//x/p", path, "-"],
                  ["-u", "x", path, path + ".missing"],
-                 ["-sn", "$F", path, other], ["-n", "1F", path, other],
+                 ["-sn", "$F", path, other], ["-n", "p;$F", path, other],
+                 ["-n", "1F", path, "-"], ["-un", "F;p", path, path + ".missing"],
                  ["-sn", "1F", path, "-"], ["-sn", "1F", path, path + ".missing"],
                  ["-i.bak", "1F", path, other], ["-i.bak", "1F", path],
                  ["-n", "$F", path], ["-un", "1F", "-"], ["-n", "1F"],

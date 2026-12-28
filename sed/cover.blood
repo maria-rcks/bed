@@ -394,13 +394,13 @@ priv fn inputs_covered(prog: Program, cfg: CliConfig, mode: CharMode) -> bool ne
     for f in cfg.files { if f == "-" { stdin_used = true } }
     // Unbuffered multi-file calls require regular files, with or without -s.
     let regular_only: bool = cfg.buffering is .Unbuffered && cfg.files.len() > 1u64
-    // GNU can name the next file after lookahead. Only print names when each
-    // file is separate and the script never needs to inspect the next record.
+    // GNU can name the next file after lookahead. Only print names when the
+    // script never needs to inspect the next record.
     for ins in prog.instrs {
         if ins.op is .FileName {
-            if cfg.in_place is .Some(_) || (cfg.files.len() > 1u64 && cfg.mode is .Combined) { return false }
+            if cfg.in_place is .Some(_) { return false }
             for cmd in prog.instrs {
-                if !(cmd.op is .FileName | .Print | .Quit { .. } | .QuitSilent { .. }) { return false }
+                if !(cmd.op is .FileName | .LineNum | .Print | .Quit { .. } | .QuitSilent { .. }) { return false }
                 if !(cmd.addr.spec is .Any | .One { addr: .Line { .. } }) { return false }
             }
             regular_only = true
