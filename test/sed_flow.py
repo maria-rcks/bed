@@ -58,7 +58,8 @@ for args in (["-u", "1q7"], ["-un", "/2/{p;q}"], ["--unbuffered", "N;Q3", "-"],
              ["-u", "$!q"], ["-uz", "1q"], ["-u", "s/1/x/;2q"],
              ["-us", "1q7"], ["-u", "-s", "$!q3", "-"], ["-usn", "=;$p"], ["-usz", "1q"],
              ["-n", "1F;1q"], ["-n", "1F;1q", "-"], ["-un", "1F;1q7"],
-             ["-unz", "1F;1Q3", "-"], ["-nz", "F;p"], ["-usn", "1F", "-"]):
+             ["-unz", "1F;1Q3", "-"], ["-nz", "F;p"], ["-usn", "1F", "-"],
+             ["-n", "1F;1P;1q"], ["-un", "1F;1P;1q7", "-"], ["-unz", "1F;1P;1q"]):
     for data in (b"1\n2\n3\n", b"1\0two\0three", b"last", b""):
         a, b = left_in_pipe(OLD, args, data), left_in_pipe(NEW, args, data)
         if a != b: bad += 1; print("UNBUFFERED", args, data, a, b)
@@ -117,6 +118,7 @@ with tempfile.TemporaryDirectory() as folder:
                  ["-snz", "1F", other, empty], ["-usn", "1F;2q7", other],
                  ["-sn", "1F;1Q3", empty, other],
                  ["-n", "F;p"], ["-n", "1F;1p"], ["-un", "p;F"], ["-un", "1p;1F"],
+                 ["-n", "1F;1P;1q"], ["-unz", "P;F", nul, empty],
                  ["-sn", "1F;1p", spelled, empty], ["-usn", "p;F", empty, spelled],
                  ["-snz", "F;p", nul, empty], ["-usnz", "p;F", nul, empty],
                  ["-n", "1F", spelled], ["-un", "1F", empty, spelled],
@@ -150,6 +152,7 @@ with tempfile.TemporaryDirectory() as folder:
             (["p", "input", "missing"], 127, b"", 0),
             (["-n", "F", "input", "missing"], 127, b"", 0),
             (["-un", "/first/F", "input", "pipe"], 127, b"", 0),
+            (["-un", "F;P", "input", "pipe"], 127, b"", 0),
         ):
             r = subprocess.run([trace, "-qq", "-e", "trace=open,openat", "-o", log,
                                 os.path.abspath(NEW), *args], cwd=folder, env=ENV,
@@ -182,6 +185,7 @@ with tempfile.TemporaryDirectory() as folder:
                  ["-i.bak", "1F", path, other], ["-i.bak", "1F", path],
                  ["-n", "$F", path], ["-un", "$F", "-"], ["-n", "1F", "-", "-"],
                  ["-n", "p;$F", path], ["-n", "F;N", "-"], ["-i.bak", "1F;1p", path],
+                 ["-n", "P;$F", path], ["-un", "F;N;P", "-"], ["-n", "F;P", "-", path],
                  ["-n", "/first/F;//p", path], ["-n", "/first/F;$p", path, other],
                  ["-n", "/first/,/last/F", path], ["-n", "/./F", path],
                  ["-i.bak", "/first/F", path], ["-un", "/first/F", path, "-"],
