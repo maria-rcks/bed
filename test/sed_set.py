@@ -20,7 +20,7 @@ for text, name in ((good, "ascii"), (mixed, "mixed")):
         same((x, y, name, "pipe"), run(OLD, ["-n", f"s/{x}.*{y}/<&>/p"], data=text), run(NEW, ["-n", f"s/{x}.*{y}/<&>/p"], data=text))
 # The guard scans from the first non-ASCII byte. A lead byte near the end
 # of a block may need continuation bytes from the next one.
-for offset in (31, 32, 61, 62, 63, 64, 127, 4095):
+for offset in (31, 32, 61, 62, 63, 64, 127, 4095, 65533, 65534, 131069):
     for seq, handoff in ((b"\xed\x9f\xbf", False), (b"\xf4\x8f\xbf\xbf", False),
                          (b"\xff", False), (b"\xed\xa0\x80", True),
                          (b"\xf4\x90\x80\x80", True), (b"\xf8\x88\x80\x80\x80", True)):
