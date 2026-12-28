@@ -76,8 +76,15 @@ for args in (["-u", "s/1/x/"], ["-un", "p;$="], ["-u", "n"], ["-us", "n"]):
 with tempfile.TemporaryDirectory() as folder:
     path = os.path.join(folder, "input")
     with open(path, "wb") as f: f.write(b"first\nsecond\nlast")
+    empty = os.path.join(folder, "empty")
+    open(empty, "wb").close()
+    other = os.path.join(folder, "other")
+    with open(other, "wb") as f: f.write(b"one\ntwo\nthree\n")
     for args in (["-u", "1q7"], ["--unbuffered", "s/s/S/g"], ["-un", "N;P;Q3"],
-                 ["-u", "-s", "2q7"], ["--unbuffered", "--separate", "-n", "=;$p"]):
+                 ["-u", "-s", "2q7"], ["--unbuffered", "--separate", "-n", "=;$p"],
+                 ["-us", "2q7", other], ["-usn", "1p;$=", other, empty],
+                 ["-u", "-s", "n;p", other], ["-usn", "1,2p", other],
+                 ["-us", "N;P", other], ["-us", "s/t/T/g", path, empty]):
         results = []
         for binary in (OLD, NEW):
             p = start(binary, [*args, path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -94,6 +101,11 @@ with tempfile.TemporaryDirectory() as folder:
                 bad += 1; print("UNBUFFERED FALLBACK", args, p.returncode)
         finally:
             p.kill(); p.wait()
+    for args in (["-us", "p", path, path + ".missing"], ["-us", "1q", path, "-"],
+                 ["-u", "p", path, other], ["-usi.bak", "d", path, other]):
+        p = start(NEW, args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if p.communicate(timeout=5)[0] or p.returncode != 127:
+            bad += 1; print("UNBUFFERED MULTI FALLBACK", args, p.returncode)
     for args in (["-u", "s/first/ok/;2q7"], ["-us", "s/first/ok/;2q7"]):
         results = []
         for binary in (OLD, NEW):

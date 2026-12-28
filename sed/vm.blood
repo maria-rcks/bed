@@ -361,6 +361,8 @@ priv fn vm_exec_cycle(prog: Program, mut st: VmState, mut out: OutWriter, mut wf
             .PrintFirstLine => { vm_emit_first_line(mut st) },
             .Next => {
                 if !st.quiet { vm_emit_ps(mut st) }
+                // With -us the file boundary check can itself read another byte.
+                if st.separate && st.unbuffered && !vm_flush_if_due(mut st, mut out)? { return VmCycle.Finished }
                 if st.separate && st.reader.at_last()? {
                     autoprint = false
                     break

@@ -314,7 +314,7 @@ priv fn has_range(pat: [u8]) -> bool {
 priv fn options_covered(cfg: CliConfig) -> bool {
     if cfg.posix || cfg.line_wrap != 70u64 { return false }
     if cfg.buffering is .Unbuffered {
-        if cfg.in_place is .Some(_) || cfg.files.len() > 1u64 { return false }
+        if cfg.in_place is .Some(_) || (cfg.files.len() > 1u64 && cfg.mode is .Combined) { return false }
     }
     for s in cfg.scripts { if s is .File { .. } { return false } }
     true
@@ -394,6 +394,9 @@ priv fn inputs_covered(prog: Program, cfg: CliConfig, mode: CharMode) -> bool ne
     if cfg.buffering is .Unbuffered && need_clean { return false }
     let stdin_used: bool = cfg.files.len() == 0u64
     for f in cfg.files { if f == "-" { stdin_used = true } }
+    // Only independent regular files can take the multi-input -us path.
+    let separate_files: bool = cfg.buffering is .Unbuffered && cfg.files.len() > 1u64
+    if separate_files && (stdin_used || carries_over(prog)) { return false }
     if stdin_used {
         if need_clean || !original.stdin_readable() || !original.at_ease(true, false) { return false }
         if !(prog.guard is .None) && !original.room_for_pipe() { return false }
@@ -407,6 +410,7 @@ priv fn inputs_covered(prog: Program, cfg: CliConfig, mode: CharMode) -> bool ne
         let st: std.sys.Stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(f))? } catch { std.sys.IoError { .. } => return false }
         if st.kind is .Dir || st.len > LONGEST { return false }
         if !(st.kind is .File) {
+            if separate_files { return false }
             if cfg.buffering is .Unbuffered {
                 let facts: original.FileFacts = try { original.facts_of_path(f)? } catch { std.os.Errno { .. } => return false }
                 if (facts.mode & 0o170000u32) != 0o010000u32 { return false }
