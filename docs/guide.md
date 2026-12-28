@@ -17,7 +17,9 @@ Before it reads anything, bed decides whether it covers a call. If not, the proc
 
 With `-u` on standard input, a single regular file or a named pipe, bed reads one byte at a time and flushes output before waiting for more. After `sed -u '1q'`, the next reader of the pipe starts at the second line.
 
-An edit with `-i` writes a new file beside the old one and renames it, as GNU sed does. A crash leaves the old text or the new, whole.
+An edit with `-i` writes a new file beside the old one and renames it. With `-i.bak`, bed first moves the input to its backup name, replacing any previous backup. If installing the new file fails, bed checks the backup's device and inode and tries to move it back without overwriting a newly created target. It reports the result and exits 4. If recovery fails, check the backup path in the diagnostic.
+
+The two moves are separate. An interruption between them can leave the input only at the backup path. The backup check cannot prevent another writer from changing it immediately afterwards. There is no power-loss guarantee.
 
 In a UTF-8 locale, `\w`, letter classes and case changes are certain only on ASCII text, and `.` only on well-formed text. If each line stands alone, bed does the lines before the first odd one, and the original gets the rest.
 

@@ -1,6 +1,6 @@
 /// `sed -i`: the same steps as GNU sed 4.9. The new text goes to `sedXXXXXX` beside the file; when
-/// it is complete, the file's owner and mode are copied, and one `rename` puts it in place. Until
-/// that rename the original file is untouched, whatever stops the process.
+/// it is complete, the file's owner and mode are copied. With a backup, the old file moves
+/// to its backup name before the new file takes its place.
 namespace sed
 
 /// Edits run here. Set this to false to send every `-i` to the original.
@@ -116,8 +116,15 @@ priv fn edit_file(prog: Program, cfg: CliConfig, path: str, suffix: str) -> Stre
         match ran {
             .Ok(res) => {
                 out.close()?
-                if suffix.len() > 0u64 { move_over(path, "$path$suffix")? }
-                move_over(temp, path)?;
+                if suffix.len() == 0u64 {
+                    move_over(temp, path)?
+                } else {
+                    let backup: str = "$path$suffix"
+                    move_over(path, backup)?
+                    try { move_over(temp, path)? } catch {
+                        e => fail recovery_error(path, backup, facts, e),
+                    }
+                };
                 .Ok(res)
             },
             .Err(e) => {
@@ -134,6 +141,20 @@ priv fn edit_file(prog: Program, cfg: CliConfig, path: str, suffix: str) -> Stre
             fail e
         },
     }
+}
+
+/// Only recover the input we saw. A failed recovery must leave any new target alone.
+priv fn recovery_error(path: str, backup: str, facts: original.FileFacts, cause: SedError) -> SedError needs { original.HostSys } {
+    let saved: original.FileFacts = try { original.facts_of_path(backup)? } catch {
+        std.os.Errno { code } => return make_error_code("${cause.msg}. Cannot check backup $backup for $path: ${errno_text(code)}", 4u8),
+    }
+    if saved.dev != facts.dev || saved.inode != facts.inode {
+        return make_error_code("${cause.msg}. Backup $backup changed, did not restore $path", 4u8)
+    }
+    try { original.rename_if_absent(backup, path)? } catch {
+        std.os.Errno { code } => return make_error_code("${cause.msg}. Cannot restore $path from $backup: ${errno_text(code)}", 4u8),
+    }
+    make_error_code("${cause.msg}. Restored $path from $backup", 4u8)
 }
 
 priv fn move_over(from: str, to: str) needs { original.HostSys } fails { SedError } {

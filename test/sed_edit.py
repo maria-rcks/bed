@@ -206,6 +206,20 @@ with cf.ThreadPoolExecutor(12) as pool:
         # success has to mean the new text; failure has to say so and leave nothing behind
         if not ok or (code == 0) != new or (code != 0 and left and j[0] != "openat"): lost += 1; print("BAD after", j, "exit", code, "whole", ok, "new text", new, "left", left, err)
 print("failures injected", fails, "wrong", lost); bad += lost
+# A failed install after moving the input to f.bak should restore the original inode.
+for blocked in (False, True):
+    p = fresh(f"backup{blocked}")
+    original = os.stat(f"{p}/f")
+    args = ["strace", "-qq", "-o", "/dev/null", "-e", "inject=rename:error=ENOSPC:when=2"]
+    if blocked: args += ["-e", "inject=renameat2:error=EEXIST:when=1"]
+    r = subprocess.run([*args, NEW, "-i.bak", "s/old/new/", "f"], cwd=p,
+                       env={**ENV, "BLOOD_SED_ORIGINAL": "/dev/null/sed"}, capture_output=True)
+    name = "f.bak" if blocked else "f"
+    message = b"Cannot restore f from f.bak" if blocked else b"Restored f from f.bak"
+    if (r.returncode != 4 or r.stdout or b"No space left on device" not in r.stderr or message not in r.stderr
+            or os.listdir(p) != [name] or not os.path.samestat(original, os.stat(f"{p}/{name}"))
+            or open(f"{p}/{name}", "rb").read() != text):
+        bad += 1; print("BAD backup recovery", blocked, r.returncode, r.stderr, os.listdir(p))
 p = fresh("fsize"); r = subprocess.run([NEW, "-i", "s/old/new/", "f"], cwd=p, env=ENV, capture_output=True, preexec_fn=lambda: (resource.setrlimit(resource.RLIMIT_CORE, (0, 0)), resource.setrlimit(resource.RLIMIT_FSIZE, (100000, 100000)))); ok = whole(p) and r.returncode != 0
 print("file size limit: exit", r.returncode, "whole", ok); bad += not ok
 # readers during many edits never see a partial file
