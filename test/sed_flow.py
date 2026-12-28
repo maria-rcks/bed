@@ -139,6 +139,10 @@ with tempfile.TemporaryDirectory() as folder:
             (["-n", "-e", "F", "-e", "1q", "input", "empty"], 0, b"input\n", 1),
             (["-un", "/first/F;1q7", "input", "empty"], 7, b"input\n", 1),
             (["-un", "1q", "input", "empty"], 0, b"", 1),
+            (["1q", "input", "empty"], 0, b"first\n", 1),
+            (["/first/q7", "input", "empty"], 7, b"first\n", 1),
+            (["1q", "input", "pipe"], 0, b"first\n", 1),
+            (["p", "input", "missing"], 127, b"", 0),
             (["-n", "F", "input", "missing"], 127, b"", 0),
             (["-un", "/first/F", "input", "pipe"], 127, b"", 0),
         ):
