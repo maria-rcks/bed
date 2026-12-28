@@ -394,12 +394,17 @@ priv fn inputs_covered(prog: Program, cfg: CliConfig, mode: CharMode) -> bool ne
     for f in cfg.files { if f == "-" { stdin_used = true } }
     // Unbuffered multi-file calls require regular files, with or without -s.
     let regular_only: bool = cfg.buffering is .Unbuffered && cfg.files.len() > 1u64
-    // GNU can name the next file after lookahead. Only print names when the
-    // script never needs to inspect the next record.
+    // GNU can name the next file after lookahead. With -s or one file,
+    // at_last stops at the current file's EOF, so $F cannot cross files.
     for ins in prog.instrs {
         if ins.op is .FileName {
             if cfg.in_place is .Some(_) || need_clean { return false }
             for cmd in prog.instrs {
+                if cmd.addr.spec is .One { addr: .Last } {
+                    if stdin_used || prog.instrs.len() != 1u64 || cmd.addr.negated { return false }
+                    if cfg.files.len() > 1u64 && !(cfg.mode is .Separate) { return false }
+                    continue
+                }
                 // None of these commands can add a separator to pattern space, so D ends the cycle like d.
                 if !(cmd.op is .FileName | .LineNum | .Print | .PrintFirstLine | .Delete | .DeleteFirstLine | .Quit { .. } | .QuitSilent { .. }) { return false }
                 if !(cmd.addr.spec is .Any | .One { addr: .Line { .. } } | .One { addr: .Regex { re: .Some(_) } }) { return false }
