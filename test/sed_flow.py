@@ -60,7 +60,8 @@ for args in (["-u", "1q7"], ["-un", "/2/{p;q}"], ["--unbuffered", "N;Q3", "-"],
              ["-n", "1F;1q"], ["-n", "1F;1q", "-"], ["-un", "1F;1q7"],
              ["-unz", "1F;1Q3", "-"], ["-nz", "F;p"], ["-usn", "1F", "-"],
              ["-n", "1F;1P;1q"], ["-un", "1F;1P;1q7", "-"], ["-unz", "1F;1P;1q"],
-             ["-n", "1F;1d;2P"], ["-un", "1d;F;2q7", "-"], ["-unz", "F;1d;P;2Q3"]):
+             ["-n", "1F;1d;2P"], ["-un", "1d;F;2q7", "-"], ["-unz", "F;1d;P;2Q3"],
+             ["-n", "1F;1D;2P"], ["-un", "1D;F;2q7", "-"], ["-unz", "F;1D;P;2Q3"]):
     for data in (b"1\n2\n3\n", b"1\0two\0three", b"last", b""):
         a, b = left_in_pipe(OLD, args, data), left_in_pipe(NEW, args, data)
         if a != b: bad += 1; print("UNBUFFERED", args, data, a, b)
@@ -122,6 +123,8 @@ with tempfile.TemporaryDirectory() as folder:
                  ["-n", "1F;1P;1q"], ["-unz", "P;F", nul, empty],
                  ["-n", "1F;1d;2P"], ["-usn", "1d;F;P", spelled, empty],
                  ["-snz", "F;1d;P", nul, empty],
+                 ["-n", "1F;1D;2P"], ["-usn", "1D;F;P", spelled, empty],
+                 ["-snz", "F;1D;P", nul, empty],
                  ["-sn", "1F;1p", spelled, empty], ["-usn", "p;F", empty, spelled],
                  ["-snz", "F;p", nul, empty], ["-usnz", "p;F", nul, empty],
                  ["-n", "1F", spelled], ["-un", "1F", empty, spelled],
@@ -200,6 +203,7 @@ with tempfile.TemporaryDirectory() as folder:
                  ["-n", "p;$F", path], ["-n", "F;N", "-"], ["-i.bak", "1F;1p", path],
                  ["-n", "P;$F", path], ["-un", "F;N;P", "-"], ["-n", "F;P", "-", path],
                  ["-n", "F;N;D", path], ["-un", "1d;$F", "-"], ["-n", "1d;F", "-", path],
+                 ["-n", "F;G;D", path], ["-un", "1D;$F", "-"], ["-i.bak", "F;D", path],
                  ["-n", "/first/F;//p", path], ["-n", "/first/F;$p", path, other],
                  ["-n", "/first/,/last/F", path], ["-n", "/./F", path],
                  ["-i.bak", "/first/F", path], ["-un", "/first/F", path, "-"],
