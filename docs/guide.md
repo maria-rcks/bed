@@ -17,7 +17,7 @@ Before it reads anything, bed decides whether it covers a call. If not, the proc
 
 With `-u` on standard input, a single regular file or a named pipe, bed reads one byte at a time and flushes output before waiting for more. After `sed -u '1q'`, the next reader of the pipe starts at the second line.
 
-With multiple readable regular files, `-u` counts lines and matches ranges across files. The `$` address selects the last line of the last nonempty file. Adding `-s` restarts numbering and ranges at each file and makes `$` match each file's last line. In both modes, `q` ends the whole run. Scripts using hold space or a reused pattern go to the original for these calls.
+With multiple readable regular files, `-u` counts lines and matches ranges across files. The `$` address selects the last line of the last nonempty file. The hold space used by `h`, `g` and `x` carries over to the next file. Adding `-s` clears the hold space, restarts numbering and ranges at each file and makes `$` match each file's last line. In both modes, `q` ends the whole run. Scripts using `H`, `G` or a reused pattern go to the original for these calls.
 
 An edit with `-i` writes a new file beside the old one and renames it. With `-i.bak`, bed first moves the input to its backup name, replacing any previous backup. If installing the new file fails, bed checks the backup's device and inode and tries to move it back without overwriting a newly created target. It reports the result and exits 4. If recovery fails, check the backup path in the diagnostic.
 

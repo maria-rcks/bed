@@ -394,7 +394,14 @@ priv fn inputs_covered(prog: Program, cfg: CliConfig, mode: CharMode) -> bool ne
     for f in cfg.files { if f == "-" { stdin_used = true } }
     // Unbuffered multi-file calls require regular files, with or without -s.
     let unbuffered_files: bool = cfg.buffering is .Unbuffered && cfg.files.len() > 1u64
-    if unbuffered_files && (stdin_used || carries_over(prog)) { return false }
+    if unbuffered_files {
+        if stdin_used { return false }
+        // One VM handles h, g and x across files and resets hold space with -s.
+        // Keep append operations and reused patterns with GNU. Empty addresses
+        // have already been ruled out by last_pattern_known.
+        for ins in prog.instrs { if ins.op is .HoldAppend | .GetAppend { return false } }
+        for s in prog.substs { if s.re is .None { return false } }
+    }
     if stdin_used {
         if need_clean || !original.stdin_readable() || !original.at_ease(true, false) { return false }
         if !(prog.guard is .None) && !original.room_for_pipe() { return false }
