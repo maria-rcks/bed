@@ -309,7 +309,7 @@ priv fn has_range(pat: [u8]) -> bool {
 priv fn options_covered(cfg: CliConfig) -> bool {
     if cfg.posix || cfg.line_wrap != 70u64 { return false }
     if cfg.buffering is .Unbuffered {
-        if cfg.mode is .Separate || cfg.in_place is .Some(_) || cfg.files.len() > 1u64 { return false }
+        if cfg.in_place is .Some(_) || cfg.files.len() > 1u64 { return false }
     }
     for s in cfg.scripts { if s is .File { .. } { return false } }
     true

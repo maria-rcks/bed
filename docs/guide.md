@@ -24,7 +24,7 @@ In a UTF-8 locale, `\w`, letter classes and case changes are certain only on ASC
 These always go to the original:
 
 - `w`, `e`, `r`, `R`, `l`, `-f`, `--posix`, and escapes such as `\x41`
-- `-u` with multiple inputs, `-s`, `-i`, or patterns that need a character check before processing
+- `-u` with multiple inputs, `-i`, or patterns that need a character check before processing
 - a script with a mistake in it, or one that isn't written plainly, before any file is touched, and a file that can't be read
 - `^` and `$` anywhere but at the two ends of a pattern, `\b` and its relatives, `\1` inside a pattern, and `\1` in the text when a group is repeated or there is a choice
 - `//` without a pattern of its own beside it, and files over 2 GB

@@ -330,6 +330,9 @@ priv fn plan_call(args: Vec<std.bytes.Bytes>) -> Option<Covered> needs { std.sys
         if !(outcome.kind is .Run) { return .None }
         let CliOutcome { cfg, .. } = move outcome
         if !options_covered(cfg) { return .None }
+        // Covered -u calls have one input. With no file boundary, -s must not make n
+        // wait for a lookahead byte before flushing the current line.
+        if cfg.buffering is .Unbuffered { cfg.mode = .Combined }
         cfg.utf8 = mode is .Utf8
         cfg.plain_order = plain_order()
         let written: std.bytes.Bytes = load_script_bytes(cfg.scripts)?

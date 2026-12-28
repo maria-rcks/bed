@@ -55,7 +55,8 @@ print("early stops", n)
 # These calls must work without an installed original, including when the next reader shares stdin.
 ENV["BLOOD_SED_ORIGINAL"] = "/dev/null/sed"
 for args in (["-u", "1q7"], ["-un", "/2/{p;q}"], ["--unbuffered", "N;Q3", "-"],
-             ["-u", "$!q"], ["-uz", "1q"], ["-u", "s/1/x/;2q"]):
+             ["-u", "$!q"], ["-uz", "1q"], ["-u", "s/1/x/;2q"],
+             ["-us", "1q7"], ["-u", "-s", "$!q3", "-"], ["-usn", "=;$p"], ["-usz", "1q"]):
     for data in (b"1\n2\n3\n", b"1\0two\0three", b"last", b""):
         a, b = left_in_pipe(OLD, args, data), left_in_pipe(NEW, args, data)
         if a != b: bad += 1; print("UNBUFFERED", args, data, a, b)
@@ -68,14 +69,15 @@ with os.fdopen(os.memfd_create("sed-flow"), "w+b", buffering=0) as stream:
         p = start(binary, ["-u", "$!q7"], stdin=stream, stdout=subprocess.PIPE)
         results.append((p.communicate()[0], p.returncode, stream.tell()))
     if results[0] != results[1]: bad += 1; print("UNBUFFERED OFFSET", results)
-for args in (["-u", "s/1/x/"], ["-un", "p;$="], ["-u", "n"]):
+for args in (["-u", "s/1/x/"], ["-un", "p;$="], ["-u", "n"], ["-us", "n"]):
     pieces = [b"1\n", b"par", b"tial\n", b"last"]
     a, b = seen_while_open(OLD, args, pieces), seen_while_open(NEW, args, pieces)
     if a != b: bad += 1; print("UNBUFFERED FLOW", args, a, b)
 with tempfile.TemporaryDirectory() as folder:
     path = os.path.join(folder, "input")
     with open(path, "wb") as f: f.write(b"first\nsecond\nlast")
-    for args in (["-u", "1q7"], ["--unbuffered", "s/s/S/g"], ["-un", "N;P;Q3"]):
+    for args in (["-u", "1q7"], ["--unbuffered", "s/s/S/g"], ["-un", "N;P;Q3"],
+                 ["-u", "-s", "2q7"], ["--unbuffered", "--separate", "-n", "=;$p"]):
         results = []
         for binary in (OLD, NEW):
             p = start(binary, [*args, path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -84,25 +86,27 @@ with tempfile.TemporaryDirectory() as folder:
     fifo = os.path.join(folder, "pipe")
     os.mkfifo(fifo)
     # Without a writer, even a speculative open would hang before fallback.
-    for args in (["-u", "s/./x/"], ["-ui", "1q"], ["-u", "p", path]):
+    for args in (["-u", "s/./x/"], ["-ui", "1q"], ["-u", "p", path],
+                 ["-us", "s/./x/"], ["-usi", "1q"], ["-us", "p", path]):
         p = start(NEW, [*args, fifo], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             if p.communicate(timeout=5)[0] or p.returncode != 127:
                 bad += 1; print("UNBUFFERED FALLBACK", args, p.returncode)
         finally:
             p.kill(); p.wait()
-    results = []
-    for binary in (OLD, NEW):
-        with os.fdopen(os.open(fifo, os.O_RDWR | os.O_NONBLOCK), "r+b", buffering=0) as stream:
-            p = start(binary, ["-u", "s/first/ok/;2q7", fifo], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            try:
-                stream.write(b"first\n")
-                first = os.read(p.stdout.fileno(), 32) if select.select([p.stdout], [], [], 5)[0] else None
-                stream.write(b"second\nlast\n")
-                results.append((first, *p.communicate(timeout=5), p.returncode, stream.read(32)))
-            finally:
-                p.kill(); p.wait()
-    if results[0] != results[1]: bad += 1; print("UNBUFFERED FIFO", results)
+    for args in (["-u", "s/first/ok/;2q7"], ["-us", "s/first/ok/;2q7"]):
+        results = []
+        for binary in (OLD, NEW):
+            with os.fdopen(os.open(fifo, os.O_RDWR | os.O_NONBLOCK), "r+b", buffering=0) as stream:
+                p = start(binary, [*args, fifo], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    stream.write(b"first\n")
+                    first = os.read(p.stdout.fileno(), 32) if select.select([p.stdout], [], [], 5)[0] else None
+                    stream.write(b"second\nlast\n")
+                    results.append((first, *p.communicate(timeout=5), p.returncode, stream.read(32)))
+                finally:
+                    p.kill(); p.wait()
+        if results[0] != results[1]: bad += 1; print("UNBUFFERED FIFO", args, results)
 del ENV["BLOOD_SED_ORIGINAL"]
 
 def left_early(binary, args, size, rounds=150):
