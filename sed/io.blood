@@ -308,7 +308,7 @@ pub fn OutWriter.write_bytes(mut w: OutWriter, data: [u8]) -> WriteStatus needs 
         }
         w.buf.push_bytes(rest[full..rest.len])
     }
-    if w.pace is .Terminal { return w.flush()? }
+    if w.unbuffered || w.pace is .Terminal { return w.flush()? }
     .Ok
 }
 
@@ -685,8 +685,7 @@ pub struct LineReader {
     pending_file_idx: u64,
     pending_is_file_last: bool,
     had_error: bool,
-    /// The most one read takes from standard input. A script that can stop early reads as little
-    /// as GNU sed does (one 4096-byte block), so the next reader of a pipe finds the same rest.
+    /// GNU reads one byte at a time with -u and a 4096-byte block with buffered early exits.
     stdin_block: u64,
     /// What messages call standard input.
     stdin_name: str = "stdin",

@@ -52,6 +52,28 @@ for args in stops:
         if a != b: bad += 1; print("LEFT", args, len(data), "old", a[1], len(a[0]), len(a[2]), "new", b[1], len(b[0]), len(b[2]))
 print("early stops", n)
 
+# These calls must work without an installed original, including when the next reader shares stdin.
+ENV["BLOOD_SED_ORIGINAL"] = "/dev/null/sed"
+for args in (["-u", "1q7"], ["-un", "/2/{p;q}"], ["--unbuffered", "N;Q3", "-"],
+             ["-u", "$!q"], ["-uz", "1q"], ["-u", "s/1/x/;2q"]):
+    for data in (b"1\n2\n3\n", b"1\0two\0three", b"last", b""):
+        a, b = left_in_pipe(OLD, args, data), left_in_pipe(NEW, args, data)
+        if a != b: bad += 1; print("UNBUFFERED", args, data, a, b)
+# A $ address peeks one byte ahead. Even on a seekable descriptor GNU leaves it consumed.
+with os.fdopen(os.memfd_create("sed-flow"), "w+b", buffering=0) as stream:
+    stream.write(lines)
+    results = []
+    for binary in (OLD, NEW):
+        stream.seek(0)
+        p = start(binary, ["-u", "$!q7"], stdin=stream, stdout=subprocess.PIPE)
+        results.append((p.communicate()[0], p.returncode, stream.tell()))
+    if results[0] != results[1]: bad += 1; print("UNBUFFERED OFFSET", results)
+for args in (["-u", "s/1/x/"], ["-un", "p;$="], ["-u", "n"]):
+    pieces = [b"1\n", b"par", b"tial\n", b"last"]
+    a, b = seen_while_open(OLD, args, pieces), seen_while_open(NEW, args, pieces)
+    if a != b: bad += 1; print("UNBUFFERED FLOW", args, a, b)
+del ENV["BLOOD_SED_ORIGINAL"]
+
 def left_early(binary, args, size, rounds=150):
     n = 0
     for _ in range(rounds):

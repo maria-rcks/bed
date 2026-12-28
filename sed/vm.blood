@@ -293,6 +293,8 @@ priv fn vm_exec_cycle(prog: Program, mut st: VmState, mut out: OutWriter, mut wf
     let quitting: bool = false
     let quit_code: u8 = 0u8
     while pc < code_len {
+        // The next address may wait for input to tell whether this is the last line.
+        if st.unbuffered && !vm_flush_if_due(mut st, mut out)? { return VmCycle.Finished }
         let cur_pc: u64 = pc
         let inst: Instr = prog.instrs[pc]
         pc += 1u64
@@ -654,7 +656,8 @@ priv fn vm_finish(move st: VmState) -> (bool, VmSharedState) needs { std.sys.Fs 
 priv fn run_vm_with(prog: Program, cfg: CliConfig, files: [str], mut out: OutWriter, mut wfiles: WriteFileTable, mut shared: VmSharedState) -> StreamResult needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
     let reader: LineReader = LineReader.new(files, cfg.sep, cfg.mode)
     reader.stdin_name = cfg.input_name.clone()
-    if has_quit(prog) { reader.stdin_block = 4096u64 }
+    if cfg.buffering is .Unbuffered { reader.stdin_block = 1u64 }
+    else if has_quit(prog) { reader.stdin_block = 4096u64 }
     let cur_shared: VmSharedState = std.mem.replace(mut shared, VmSharedState { wpend: [], last_regex: .None, regex_has_sub: [] })
     let st: VmState = VmState.new(prog, cfg, move reader, out.is_stdout(), move cur_shared)
     // What a reader, or somebody at a terminal, sees while the input takes a break is what the original shows.
@@ -688,7 +691,8 @@ priv fn run_vm_with(prog: Program, cfg: CliConfig, files: [str], mut out: OutWri
             fail err
         },
         .Ok((exit_code, did_quit, tail)) => {
-            let unread: u64 = if did_quit { st.reader.unread_stdin() } else { 0u64 }
+            // With -u GNU leaves even seekable stdin past the byte inspected by a $ address.
+            let unread: u64 = if did_quit && !st.unbuffered { st.reader.unread_stdin() } else { 0u64 }
             let (had_io_error, next_shared) = vm_finish(move st)
             shared = move next_shared
             if tail is .BrokenPipe { return StreamResult { code: 0u8, had_io_error, quit: did_quit } }

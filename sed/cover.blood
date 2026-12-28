@@ -307,7 +307,11 @@ priv fn has_range(pat: [u8]) -> bool {
 
 /// Whether every option in `cfg` is one this program has proven equal.
 priv fn options_covered(cfg: CliConfig) -> bool {
-    if cfg.posix || cfg.buffering is .Unbuffered || cfg.line_wrap != 70u64 { return false }
+    if cfg.posix || cfg.line_wrap != 70u64 { return false }
+    if cfg.buffering is .Unbuffered {
+        if cfg.mode is .Separate || cfg.files.len() > 1u64 { return false }
+        if cfg.files.len() == 1u64 && cfg.files[0] != "-" { return false }
+    }
     for s in cfg.scripts { if s is .File { .. } { return false } }
     true
 }
@@ -366,7 +370,8 @@ priv const ASCII_PROBE_CAP: u64 = 67108864u64
 /// What to watch for while reading, instead of looking through the input first: `.None` when
 /// nothing can go wrong, or when the script carries something from line to line.
 priv fn guard_for(prog: Program, cfg: CliConfig, mode: CharMode) -> Guard {
-    if cfg.in_place is .Some(_) || cfg.files.len() > 1u64 || !lines_stand_alone(prog) { return .None }
+    // A mid-stream handoff would buffer input that the next reader may need.
+    if cfg.buffering is .Unbuffered || cfg.in_place is .Some(_) || cfg.files.len() > 1u64 || !lines_stand_alone(prog) { return .None }
     if prog.changes_case { return .AsciiText }
     if mode is .Utf8 && prog.reads_chars { return .Ascii }
     if mode is .Utf8 && prog.any_byte { return .WellFormed }

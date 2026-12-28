@@ -15,13 +15,16 @@ Keep the original installed. bed looks for it in `/usr/bin` and a few other usua
 
 Before it reads anything, bed decides whether it covers a call. If not, the process becomes the original, with the same arguments. Covered are line ranges, `s`, `y`, `p`, `d`, `q`, `n`, `N`, `D`, `G`, `H`, `h`, `g`, `x`, `a`, `i`, `c`, `=`, labels and branches, with `-n`, `-e`, `-E`, `-s`, `-z` and `-i`.
 
+With `-u` on standard input, bed reads one byte at a time and flushes output before waiting for more. After `sed -u '1q'`, the next reader of the pipe starts at the second line.
+
 An edit with `-i` writes a new file beside the old one and renames it, as GNU sed does. A crash leaves the old text or the new, whole.
 
 In a UTF-8 locale, `\w`, letter classes and case changes are certain only on ASCII text, and `.` only on well-formed text. If each line stands alone, bed does the lines before the first odd one, and the original gets the rest.
 
 These always go to the original:
 
-- `w`, `e`, `r`, `R`, `l`, `-f`, `-u`, `--posix`, and escapes such as `\x41`
+- `w`, `e`, `r`, `R`, `l`, `-f`, `--posix`, and escapes such as `\x41`
+- `-u` with named files, multiple inputs, `-s`, or patterns that need a UTF-8 check before processing
 - a script with a mistake in it, or one that isn't written plainly, before any file is touched, and a file that can't be read
 - `^` and `$` anywhere but at the two ends of a pattern, `\b` and its relatives, `\1` inside a pattern, and `\1` in the text when a group is repeated or there is a choice
 - `//` without a pattern of its own beside it, and files over 2 GB

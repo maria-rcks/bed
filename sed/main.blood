@@ -344,8 +344,8 @@ priv fn plan_call(args: Vec<std.bytes.Bytes>) -> Option<Covered> needs { std.sys
     // Nobody could go on half way then, so the whole input is looked at before the first byte goes out.
     if !(call.prog.guard is .None) && !original.is_there("sed", "BLOOD_SED_ORIGINAL") { call.prog.guard = .None }
     if !commands_covered(call.prog) || !inputs_covered(call.prog, call.cfg, mode) || !edits_covered(call.prog, call.cfg) { return .None }
-    // Only the instruction loop knows how much input a `q` leaves behind.
-    if has_quit(call.prog) { call.prog.fast_plan = .None };
+    // Only the instruction loop controls read-ahead for `q` and `-u`.
+    if has_quit(call.prog) || call.cfg.buffering is .Unbuffered { call.prog.fast_plan = .None };
     .Some(move call)
 }
 
