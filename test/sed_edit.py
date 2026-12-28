@@ -130,6 +130,11 @@ SED -i '1~2d' big; SED -i '/9$/!d' big
 SED -i "1r b" a
 SED -i 'y/ab/ba/' a""".split("\n")]
 
+# A bracketed period is literal in byte locales. Block fallback so GNU can't mask a handoff.
+CASES += [(r"printf ': .4g\n:.4g :x4g :.4g\n\377:.4g' > table.py; chmod 640 table.py",
+           f"export LC_ALL={locale} BLOOD_SED_ORIGINAL=/dev/null/sed; SED {flag} 's/:[.]4g/:.5g/g' table.py")
+          for locale in ("C", "POSIX") for flag in ("-i", "-i.bak")]
+
 def compare(c):
     x, y = run(OLD, *c), run(NEW, *c); return c, x, y
 def show(c, x, y):

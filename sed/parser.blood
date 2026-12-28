@@ -346,7 +346,7 @@ priv fn par_note_pattern(mut st: ParState, pat: [u8], dialect: RegexDialect, ica
     if st.null_data && dialect is .Ere && anchor_inside(pat) { st.prog.needs_original = true }
     if repeats_empty_group(pat, dialect is .Bre) { st.prog.empty_groups = true }
     if refers_back(pat) { st.prog.reads_groups = true }
-    if takes_any_byte(pat) { st.prog.any_byte = true }
+    if takes_any_byte(pat, st.utf8) { st.prog.any_byte = true }
     if beyond_ascii(pat) && (icase || !st.utf8 || !clean_wide_pattern(pat)) && (icase || probe_literal(pat, dialect) is .None) { st.prog.needs_original = true }
 }
 

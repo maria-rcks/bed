@@ -59,12 +59,17 @@ priv fn class_is_exact(pat: [u8], at: u64) -> bool {
 
 /// Whether `pat` has a part that takes bytes above 127 when text is read as bytes, or, as `\B`, a place
 /// between two of them.
-priv fn takes_any_byte(pat: [u8]) -> bool {
+priv fn takes_any_byte(pat: [u8], utf8: bool) -> bool {
     let i: u64 = 0u64
     while i < pat.len {
         if pat[i] == '\\' {
             if i + 1u64 < pat.len && (pat[i + 1u64] == 'W' || pat[i + 1u64] == 'S' || pat[i + 1u64] == 'B') { return true }
             i += 2u64
+            continue
+        }
+        // In byte locales [.] matches only ASCII period. Keep the UTF-8 input guard.
+        if !utf8 && pat[i] == '[' && std.bytes.starts_with(pat[i..pat.len], b"[.]") {
+            i += 3u64
             continue
         }
         if pat[i] == '.' || (pat[i] == '[' && i + 1u64 < pat.len && pat[i + 1u64] == '^') { return true }
