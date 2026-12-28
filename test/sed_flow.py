@@ -1,7 +1,7 @@
 """How output flows: old beside new. sed_flow.py OLD NEW
 Checks what has come out of a live pipe at a given moment, and how often a reader that leaves
 early ends sed with SIGPIPE. Both programs are started under the name `sed`."""
-import os, subprocess, sys, time, concurrent.futures as cf
+import os, select, subprocess, sys, tempfile, time, concurrent.futures as cf
 
 OLD, NEW = sys.argv[1:3]
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
@@ -72,6 +72,37 @@ for args in (["-u", "s/1/x/"], ["-un", "p;$="], ["-u", "n"]):
     pieces = [b"1\n", b"par", b"tial\n", b"last"]
     a, b = seen_while_open(OLD, args, pieces), seen_while_open(NEW, args, pieces)
     if a != b: bad += 1; print("UNBUFFERED FLOW", args, a, b)
+with tempfile.TemporaryDirectory() as folder:
+    path = os.path.join(folder, "input")
+    with open(path, "wb") as f: f.write(b"first\nsecond\nlast")
+    for args in (["-u", "1q7"], ["--unbuffered", "s/s/S/g"], ["-un", "N;P;Q3"]):
+        results = []
+        for binary in (OLD, NEW):
+            p = start(binary, [*args, path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            results.append((*p.communicate(timeout=5), p.returncode))
+        if results[0] != results[1]: bad += 1; print("UNBUFFERED FILE", args, results)
+    fifo = os.path.join(folder, "pipe")
+    os.mkfifo(fifo)
+    # Without a writer, even a speculative open would hang before fallback.
+    for args in (["-u", "s/./x/"], ["-ui", "1q"], ["-u", "p", path]):
+        p = start(NEW, [*args, fifo], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            if p.communicate(timeout=5)[0] or p.returncode != 127:
+                bad += 1; print("UNBUFFERED FALLBACK", args, p.returncode)
+        finally:
+            p.kill(); p.wait()
+    results = []
+    for binary in (OLD, NEW):
+        with os.fdopen(os.open(fifo, os.O_RDWR | os.O_NONBLOCK), "r+b", buffering=0) as stream:
+            p = start(binary, ["-u", "s/first/ok/;2q7", fifo], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                stream.write(b"first\n")
+                first = os.read(p.stdout.fileno(), 32) if select.select([p.stdout], [], [], 5)[0] else None
+                stream.write(b"second\nlast\n")
+                results.append((first, *p.communicate(timeout=5), p.returncode, stream.read(32)))
+            finally:
+                p.kill(); p.wait()
+    if results[0] != results[1]: bad += 1; print("UNBUFFERED FIFO", results)
 del ENV["BLOOD_SED_ORIGINAL"]
 
 def left_early(binary, args, size, rounds=150):

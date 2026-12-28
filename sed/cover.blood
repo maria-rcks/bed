@@ -309,8 +309,7 @@ priv fn has_range(pat: [u8]) -> bool {
 priv fn options_covered(cfg: CliConfig) -> bool {
     if cfg.posix || cfg.line_wrap != 70u64 { return false }
     if cfg.buffering is .Unbuffered {
-        if cfg.mode is .Separate || cfg.files.len() > 1u64 { return false }
-        if cfg.files.len() == 1u64 && cfg.files[0] != "-" { return false }
+        if cfg.mode is .Separate || cfg.in_place is .Some(_) || cfg.files.len() > 1u64 { return false }
     }
     for s in cfg.scripts { if s is .File { .. } { return false } }
     true
@@ -386,6 +385,8 @@ priv fn inputs_covered(prog: Program, cfg: CliConfig, mode: CharMode) -> bool ne
     // GNU's own engines disagree on what `.` takes in some malformed text. A file can be checked
     // for it first; a pipe can't.
     let need_clean: bool = prog.guard is .None && (need_ascii || (mode is .Utf8 && prog.any_byte))
+    // Never consume a named stream to decide whether an unbuffered call needs the original.
+    if cfg.buffering is .Unbuffered && need_clean { return false }
     let stdin_used: bool = cfg.files.len() == 0u64
     for f in cfg.files { if f == "-" { stdin_used = true } }
     if stdin_used {
@@ -401,6 +402,10 @@ priv fn inputs_covered(prog: Program, cfg: CliConfig, mode: CharMode) -> bool ne
         let st: std.sys.Stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(f))? } catch { std.sys.IoError { .. } => return false }
         if st.kind is .Dir || st.len > LONGEST { return false }
         if !(st.kind is .File) {
+            if cfg.buffering is .Unbuffered {
+                let facts: original.FileFacts = try { original.facts_of_path(f)? } catch { std.os.Errno { .. } => return false }
+                if (facts.mode & 0o170000u32) != 0o010000u32 { return false }
+            }
             if !(prog.guard is .None) { return false }
             // Never opened just to look: closing a pipe again would end the program writing it.
             if need_clean || f == "/dev/stdin" { return false }

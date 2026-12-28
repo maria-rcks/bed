@@ -686,7 +686,7 @@ pub struct LineReader {
     pending_is_file_last: bool,
     had_error: bool,
     /// GNU reads one byte at a time with -u and a 4096-byte block with buffered early exits.
-    stdin_block: u64,
+    read_block: u64,
     /// What messages call standard input.
     stdin_name: str = "stdin",
 }
@@ -715,7 +715,7 @@ pub fn LineReader.new(files: [str], sep: LineSep, mode: RunMode) -> LineReader {
         pending_file_idx: 0u64,
         pending_is_file_last: false,
         had_error: false,
-        stdin_block: IO_BUF_CAP,
+        read_block: IO_BUF_CAP,
     }
 }
 
@@ -740,7 +740,7 @@ priv fn line_reader_from_bytes(input: [u8], sep: LineSep) -> LineReader {
         pending_file_idx: 0u64,
         pending_is_file_last: false,
         had_error: false,
-        stdin_block: IO_BUF_CAP,
+        read_block: IO_BUF_CAP,
     }
 }
 
@@ -848,10 +848,11 @@ priv fn LineReader.refill(mut r: LineReader) -> u64 needs { std.sys.Fs, std.sys.
     r.buf.reserve(IO_BUF_CAP)
     let got_res: Result<u64, std.sys.IoError> = try {
         let got: u64 = match r.source {
-            .Stdin => std.sys.Stdio.read_in_max(mut r.buf, r.stdin_block)?,
+            .Stdin => std.sys.Stdio.read_in_max(mut r.buf, r.read_block)?,
             .File => {
                 let fds: [std.os.Fd] = r.fd_slot.view_linear()
-                std.sys.Fs.read_some(fds[0], mut r.buf)?
+                if r.read_block == 1u64 { std.sys.Fs.read_some_max(fds[0], mut r.buf, 1u64)? }
+                else { std.sys.Fs.read_some(fds[0], mut r.buf)? }
             },
             .Closed | .Memory => 0u64,
         }
