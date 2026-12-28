@@ -18,6 +18,20 @@ for text, name in ((good, "ascii"), (mixed, "mixed")):
         for s in (f"s/{x}.*{y}/<&>/", f"s/{x}.*{y}/-/g", f"/{x}.*{y}/d"):
             for env in ("C.UTF-8", "C") if s[0] == "/" else ("C.UTF-8",): same((s, name, env), run(OLD, [s, "f"], env), run(NEW, [s, "f"], env))
         same((x, y, name, "pipe"), run(OLD, ["-n", f"s/{x}.*{y}/<&>/p"], data=text), run(NEW, ["-n", f"s/{x}.*{y}/<&>/p"], data=text))
+# The guard scans from the first non-ASCII byte. A lead byte near the end
+# of a block may need continuation bytes from the next one.
+for offset in (31, 32, 61, 62, 63, 64, 127, 4095):
+    for seq, handoff in ((b"\xed\x9f\xbf", False), (b"\xf4\x8f\xbf\xbf", False),
+                         (b"\xff", False), (b"\xed\xa0\x80", True),
+                         (b"\xf4\x90\x80\x80", True), (b"\xf8\x88\x80\x80\x80", True)):
+        data = b"\na\xc3\xa9" + b"x" * (offset - 2) + seq + b"b\n\nab"
+        args = ["-n", "/a.*b/p"]
+        expected = run(OLD, args, data=data)
+        same((offset, seq), expected, run(NEW, args, data=data))
+        p = subprocess.run([NEW, *args], input=data, capture_output=True,
+                           env={"LC_ALL": "C.UTF-8", "BLOOD_SED_ORIGINAL": "/usr/bin/false"})
+        same((offset, seq, "handoff"), (1, b"", b"") if handoff else expected,
+             (p.returncode, p.stdout, p.stderr))
 # every pair of small patterns on whole and broken characters, in three locales
 T = "\u00e9\na\u00e9\n\u00e9a\na\u00e9b\n \u00e9 \nx\u00e9x\n\u00e9\u00e9\na \u00e9 b\n\u65e5\u672c\n".encode() + b"\xff\n\xc3\n\xa9a\n\xff\xfe\na\xffb\n"
 A = ["\\B","\\b","\\<","\\>","\\w","\\W",r"x*","a*","","\\s*","[a-z]*","[^a]*","[^a]",".",".*","b\\?","[[:alpha:]]","[[:alpha:]]*","[[:space:]]*","\\S","\\S*","^","$","\\w*","\\W*","[\u00e9]","\u00e9","\u00e9*","[^\u00e9]","\u00e9\\?","\\(a\\|\\)","a\\{0,1\\}","[[:punct:]]","[[:print:]]","[^[:print:]]","[^[:space:]]","[[:upper:]]","\\`","\\'", "\\(x*\\)", "\\(^\\|x\\)", "[[:digit:]]*", "\\(\\w\\)*", "\\n*", "[a-z]\\{0,2\\}", "[]a]*", "[^]a]*", "\\t*", "b\\{0\\}[^-Z]\\{0\\}", "x\\{0,0\\}", "[^-Z]*", "[^z]\\{0,1\\}"]
