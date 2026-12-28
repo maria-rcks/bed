@@ -132,13 +132,16 @@ with tempfile.TemporaryDirectory() as folder:
         if results[0] != results[1]: bad += 1; print("UNBUFFERED FILE", args, results)
     fifo = os.path.join(folder, "pipe")
     os.mkfifo(fifo)
-    # Preflight must not open an input before a later refusal or a file skipped by q.
+    # Preflight must not open ordinary files twice or open files skipped by q or fallback.
     if trace := shutil.which("strace"):
         log = os.path.join(folder, "opens")
         for args, code, output, count in (
             (["-n", "-e", "F", "-e", "1q", "input", "empty"], 0, b"input\n", 1),
             (["-un", "/first/F;1q7", "input", "empty"], 7, b"input\n", 1),
             (["-un", "1q", "input", "empty"], 0, b"", 1),
+            (["1q", "input"], 0, b"first\n", 1),
+            (["-n", "1p", "input"], 0, b"first\n", 1),
+            (["s/first/new/", "input"], 0, b"new\nsecond\nlast", 1),
             (["1q", "input", "empty"], 0, b"first\n", 1),
             (["/first/q7", "input", "empty"], 7, b"first\n", 1),
             (["1q", "input", "pipe"], 0, b"first\n", 1),
