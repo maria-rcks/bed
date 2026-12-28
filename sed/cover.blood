@@ -398,7 +398,7 @@ priv fn inputs_covered(prog: Program, cfg: CliConfig, mode: CharMode) -> bool ne
     // file is separate and the script never needs to inspect the next record.
     for ins in prog.instrs {
         if ins.op is .FileName {
-            if cfg.files.len() < 2u64 || cfg.mode is .Combined || cfg.in_place is .Some(_) { return false }
+            if cfg.in_place is .Some(_) || (cfg.files.len() > 1u64 && cfg.mode is .Combined) { return false }
             for cmd in prog.instrs {
                 if !(cmd.op is .FileName | .Quit { .. } | .QuitSilent { .. }) { return false }
                 if !(cmd.addr.spec is .Any | .One { addr: .Line { .. } }) { return false }
