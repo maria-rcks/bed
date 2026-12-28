@@ -98,7 +98,10 @@ with tempfile.TemporaryDirectory() as folder:
                  ["-u", "G", empty, other], ["-us", "G", path, empty],
                  ["-un", "/last/H;/first/{G;p;}", path, empty],
                  ["-usn", "/last/H;/first/{G;p;}", path, empty],
-                 ["-u", "H;G;2q7", other], ["-us", "G;h;$!d", other]):
+                 ["-u", "H;G;2q7", other], ["-us", "G;h;$!d", other],
+                 ["-un", "/t/s//bar/p", other, empty], ["-usn", "/t/s//bar/p", other, empty],
+                 ["-un", "/t/s//bar/p;4q7", other, empty], ["-usn", "/t/s//bar/p;2q7", other],
+                 ["-un", "/one/s//1/p;/first/s//2/p", other, empty]):
         results = []
         for binary in (OLD, NEW):
             p = start(binary, [*args, path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -108,7 +111,8 @@ with tempfile.TemporaryDirectory() as folder:
     os.mkfifo(fifo)
     # Without a writer, even a speculative open would hang before fallback.
     for args in (["-u", "s/./x/"], ["-ui", "1q"], ["-u", "p", path],
-                 ["-us", "s/./x/"], ["-usi", "1q"], ["-us", "p", path]):
+                 ["-us", "s/./x/"], ["-usi", "1q"], ["-us", "p", path],
+                 ["-un", "/first/s//x/p", path]):
         p = start(NEW, [*args, fifo], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             if p.communicate(timeout=5)[0] or p.returncode != 127:
@@ -118,7 +122,9 @@ with tempfile.TemporaryDirectory() as folder:
     for args in (["-us", "p", path, path + ".missing"], ["-us", "1q", path, "-"],
                  ["-u", "p", path, path + ".missing"], ["-us", "h", path, "-"],
                  ["-u", "H;p", path, "-"], ["-us", "G", path, path + ".missing"],
-                 ["-u", "/first/s//x/", path, other], ["-u", "x", path, path + ".missing"],
+                 ["-u", "p;s//x/", path, other], ["-us", "/first/!s//x/", path, other],
+                 ["-u", "/first/Is//x/", path, other], ["-un", "/first/s//x/p", path, "-"],
+                 ["-u", "x", path, path + ".missing"],
                  ["-u", "p", path, "-"], ["-usi.bak", "d", path, other]):
         p = start(NEW, args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if p.communicate(timeout=5)[0] or p.returncode != 127:
