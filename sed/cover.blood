@@ -398,10 +398,10 @@ priv fn inputs_covered(prog: Program, cfg: CliConfig, mode: CharMode) -> bool ne
     // script never needs to inspect the next record.
     for ins in prog.instrs {
         if ins.op is .FileName {
-            if cfg.in_place is .Some(_) { return false }
+            if cfg.in_place is .Some(_) || need_clean { return false }
             for cmd in prog.instrs {
                 if !(cmd.op is .FileName | .LineNum | .Print | .Quit { .. } | .QuitSilent { .. }) { return false }
-                if !(cmd.addr.spec is .Any | .One { addr: .Line { .. } }) { return false }
+                if !(cmd.addr.spec is .Any | .One { addr: .Line { .. } } | .One { addr: .Regex { re: .Some(_) } }) { return false }
             }
             regular_only = true
             break
