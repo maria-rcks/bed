@@ -559,6 +559,7 @@ priv fn fast_process_stream(prog: Program, plan: FastPlan, mut src: ChunkSource,
             break
         }
         let cut: u64 = blen
+        let partial: bool = false
         if !eof {
             let back: u64 = fast_rfind_sep_after(src.buf.view_of(), searched, blen, st.sep)
             if back == searched {
@@ -567,24 +568,13 @@ priv fn fast_process_stream(prog: Program, plan: FastPlan, mut src: ChunkSource,
                     searched = blen
                     continue
                 }
-                // What is left holds at least one byte, so the end of the line is still seen below.
-                let part_out: FastChunkOut = fast_process_chunk(prog, plan, src.buf.view_range(0u64, part), mut st, mut stage, mut buf_a, mut buf_b, mut slab, mut scratch)?
-                st.pend = false
-                let sent: bool = match part_out {
-                    .Passthrough => out.write_bytes(src.buf.view_range(0u64, part))? is .Ok,
-                    .Slab { len } => len == 0u64 || out.write_bytes(slab.view_range(0u64, len))? is .Ok,
-                    .Stage => fast_flush_stage(mut stage, mut out)?,
-                }
-                src.buf.consume(part)
-                searched = blen - part
-                if !sent {
-                    st.quit = .Some(0u8)
-                    st.stop = true
-                    break
-                }
-                continue
+                // Use the same in-buffer transforms as complete lines. The retained
+                // suffix still belongs to this line, so no separator is due yet.
+                cut = part
+                partial = true
+            } else {
+                cut = back
             }
-            cut = back
         }
         let reach: u64 = guard_reach(prog.guard, src.buf.view_range(0u64, cut), st.sep)
         if reach < cut {
@@ -604,6 +594,7 @@ priv fn fast_process_stream(prog: Program, plan: FastPlan, mut src: ChunkSource,
         } else {
             fast_process_chunk(prog, plan, src.buf.view_range(0u64, cut), mut st, mut stage, mut buf_a, mut buf_b, mut slab, mut scratch)?
         }
+        if partial { st.pend = false }
         match chunk_out {
             .Passthrough => {
                 let wst: WriteStatus = out.write_bytes(src.buf.view_range(0u64, cut))?

@@ -18,6 +18,15 @@ for text, name in ((good, "ascii"), (mixed, "mixed")):
         for s in (f"s/{x}.*{y}/<&>/", f"s/{x}.*{y}/-/g", f"/{x}.*{y}/d"):
             for env in ("C.UTF-8", "C") if s[0] == "/" else ("C.UTF-8",): same((s, name, env), run(OLD, [s, "f"], env), run(NEW, [s, "f"], env))
         same((x, y, name, "pipe"), run(OLD, ["-n", f"s/{x}.*{y}/<&>/p"], data=text), run(NEW, ["-n", f"s/{x}.*{y}/<&>/p"], data=text))
+# A match crossing a file read must survive partial-line output. Only the
+# actual end of the unterminated line needs a separator before the next file.
+for at in (65531, 65534, 65536, 1048574):
+    with open("f", "wb") as f: f.write(b"x" * at + b"alphaalpha" + b"x" * 100 + b"alpha")
+    for script in ("s/alpha/bravo/g", "s/alpha/z/g", "s/alpha/longer/g", "y/ax/bc/"):
+        args = [script, "f", "f"]
+        p = subprocess.run([NEW, *args], capture_output=True,
+                           env={"LC_ALL": "C.UTF-8", "BLOOD_SED_ORIGINAL": "/dev/null/sed"})
+        same((at, script), run(OLD, args), (p.returncode, p.stdout, p.stderr))
 # The guard scans from the first non-ASCII byte. A lead byte near the end
 # of a block may need continuation bytes from the next one.
 for offset in (31, 32, 61, 62, 63, 64, 127, 4095, 65533, 65534, 131069):
