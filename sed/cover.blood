@@ -401,8 +401,13 @@ priv fn inputs_covered(prog: Program, cfg: CliConfig, mode: CharMode) -> bool ne
             if cfg.in_place is .Some(_) || need_clean { return false }
             for cmd in prog.instrs {
                 if cmd.addr.spec is .One { addr: .Last } {
-                    if stdin_used || prog.instrs.len() != 1u64 { return false }
+                    if stdin_used || !(cmd.op is .FileName) { return false }
                     if cfg.files.len() > 1u64 && !(cfg.mode is .Separate) { return false }
+                    // A trailing plain p only emits the current record.
+                    if prog.instrs.len() > 1u64 {
+                        let tail: Instr = prog.instrs[1]
+                        if prog.instrs.len() != 2u64 || !(tail.op is .Print) || !tail.addr.is_unaddressed() { return false }
+                    }
                     continue
                 }
                 // None of these commands can add a separator to pattern space, so D ends the cycle like d.

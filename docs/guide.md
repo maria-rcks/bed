@@ -23,7 +23,7 @@ In `sed -un '/foo/s//bar/p' a b`, the substitution reuses its own address patter
 
 `sed -n '1F' a b` prints the name of the first nonempty file. Line numbers continue across files, so `sed -n '3F;3p' a b` prints the name of the file containing the third line, then the line itself. Use `-s` to restart numbering in each file.
 
-`sed -sn '$F' a b` prints each nonempty file's name at its last record. `sed -sn '$!F' a b` prints the name for every record except the last in each file. Bed handles both standalone scripts on one regular file or with `-s` on multiple regular files, including with `-u` or `-z`.
+`sed -sn '$F' a b` prints each nonempty file's name at its last record. `sed -sn '$!F' a b` prints the name for every record except the last in each file. Follow either command with `p` to also print every record, as in `sed -n -e '$F' -e p a`. Bed handles these scripts on one regular file or with `-s` on multiple regular files, including with `-u` or `-z`.
 
 `sed -n '/error/F;/error/p' a b` prints each matching filename and line. Bed handles `F` on regular files or standard input alone with `=`, `p`, `P`, `d`, `D`, `q` or `Q` and single line-number or nonempty regex addresses. With no file argument or a single `-`, `F` prints `-`. Patterns needing a preliminary character check and other uses of `F` go to the original.
 
