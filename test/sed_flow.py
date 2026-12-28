@@ -93,7 +93,12 @@ with tempfile.TemporaryDirectory() as folder:
                  ["-usn", "/three/h;/first/{g;p;}", other, empty],
                  ["-un", "1h;${g;p;}", other], ["-usn", "1h;${g;p;}", other],
                  ["-un", "x;p;4q7", other, empty], ["-usn", "x;p;2q7", other],
-                 ["-u", "x", path, empty], ["-us", "x", path, empty]):
+                 ["-u", "x", path, empty], ["-us", "x", path, empty],
+                 ["-un", "H;${x;p;}", other, empty], ["-usn", "H;${x;p;}", other, empty],
+                 ["-u", "G", empty, other], ["-us", "G", path, empty],
+                 ["-un", "/last/H;/first/{G;p;}", path, empty],
+                 ["-usn", "/last/H;/first/{G;p;}", path, empty],
+                 ["-u", "H;G;2q7", other], ["-us", "G;h;$!d", other]):
         results = []
         for binary in (OLD, NEW):
             p = start(binary, [*args, path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -112,7 +117,7 @@ with tempfile.TemporaryDirectory() as folder:
             p.kill(); p.wait()
     for args in (["-us", "p", path, path + ".missing"], ["-us", "1q", path, "-"],
                  ["-u", "p", path, path + ".missing"], ["-us", "h", path, "-"],
-                 ["-u", "H", path, other], ["-us", "G", path, other],
+                 ["-u", "H;p", path, "-"], ["-us", "G", path, path + ".missing"],
                  ["-u", "/first/s//x/", path, other], ["-u", "x", path, path + ".missing"],
                  ["-u", "p", path, "-"], ["-usi.bak", "d", path, other]):
         p = start(NEW, args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
