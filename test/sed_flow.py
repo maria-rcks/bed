@@ -161,6 +161,16 @@ with tempfile.TemporaryDirectory() as folder:
             if (r.returncode != code or r.stdout != output or opens.count('"input"') != count
                     or '"empty"' in opens or '"pipe"' in opens):
                 bad += 1; print("INPUT OPENS", args, r.returncode, opens)
+        # Opening /dev/stdin on a regular file starts at zero without moving fd 0.
+        with open(path, "rb", buffering=0) as stream:
+            stream.seek(6)
+            r = subprocess.run([trace, "-qq", "-e", "trace=open,openat", "-o", log,
+                                os.path.abspath(NEW), "1q7", "/dev/stdin"], stdin=stream,
+                               env=ENV, capture_output=True, timeout=5)
+            with open(log) as f: opens = f.read()
+            if ((r.returncode, r.stdout, r.stderr, stream.tell()) != (7, b"first\n", b"", 6)
+                    or opens.count('"/dev/stdin"') != 1):
+                bad += 1; print("STDIN OPENS", r, stream.tell(), opens)
     # Without a writer, even a speculative open would hang before fallback.
     for args in (["-u", "s/./x/"], ["-ui", "1q"], ["-u", "p", path],
                  ["-us", "s/./x/"], ["-usi", "1q"], ["-us", "p", path],

@@ -437,7 +437,7 @@ priv fn inputs_covered(prog: Program, cfg: CliConfig, mode: CharMode) -> bool ne
             if !read { return false }
             if !std.bytes.is_ascii(data.view_of()) && (need_ascii || has_lax_char(data.view_of())) { return false }
             if prog.changes_case && std.bytes.find_byte(data.view_of(), 0u64, data.len(), 0u8) < data.len() { return false }
-        } else if regular_only || (cfg.in_place is .None && (cfg.files.len() > 1u64 || f != "/dev/stdin")) {
+        } else if cfg.in_place is .None {
             // Check R_OK without opening each regular input twice.
             data.clear()
             data.push_str(f)
