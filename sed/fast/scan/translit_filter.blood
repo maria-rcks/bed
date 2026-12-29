@@ -467,10 +467,12 @@ priv fn fast_filter_prefix(needle: [u8], is_del: bool, data: [u8], mut st: FastR
 /// Regex engine: a required literal jumps between candidate lines, then one `is_match` per line.
 /// Caches the empty-line match result and skips consecutive empty lines with `mask64`.
 priv fn fast_filter_regex(prog: Program, rid: u64, action: FilterAction, data: [u8], mut st: FastRun, mut stage: std.bytes.Bytes, mut scratch: RegexScratch) -> bool fails { SedError } {
-    fast_ensure_scratch(prog, mut st, mut scratch)
     let sep: u8 = st.sep
     let n: u64 = data.len
     let jump: bool = fast_prefilter_usable(prog, rid, sep)
+    // The compiler already proved that this entire pattern is a literal followed by $.
+    let suffix: [u8] = if jump && prog.regexes[rid].trim_mode == 5u8 { prog.regexes[rid].trim_table.view_of() } else { b"" }
+    if suffix.len == 0u64 { fast_ensure_scratch(prog, mut st, mut scratch) }
     let jump_lp: FastLitPair = if jump {
         fast_lit_pair_new(prog.regexes[rid].prefilter_lit.view_of())
     } else {
@@ -529,7 +531,9 @@ priv fn fast_filter_regex(prog: Program, rid: u64, action: FilterAction, data: [
         let nl: u64 = std.bytes.find_byte(data, if jump { hit } else { ls }, n, sep)
         let chomped: bool = nl < n
         let le: u64 = if chomped { nl + 1u64 } else { n }
-        let matched: bool = if gap.len() > 0u64 {
+        let matched: bool = if suffix.len > 0u64 {
+            nl - ls >= suffix.len && std.bytes.eq(data[nl - suffix.len..nl], suffix)
+        } else if gap.len() > 0u64 {
             let second: u64 = fast_lit_find_from(data[0u64..nl], hit + jump_lp.m, gap.view_of(), gap_lp)
             // `.` takes no broken character, so past ASCII the engine has the last word.
             second < nl && (std.bytes.is_ascii(data[hit..second]) || fast_engine_matches(prog, rid, data[ls..nl], mut scratch)?)
