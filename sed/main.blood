@@ -268,6 +268,7 @@ priv fn load_script_bytes(sources: Vec<ScriptSource>) -> std.bytes.Bytes needs {
 /// Runs the parsed program over `files` on one output writer: the fast whole-buffer plan when it
 /// applies, the instruction VM otherwise (using the caller's shared `w` table when provided).
 priv fn run_single_stream_with(prog: Program, cfg: CliConfig, files: [str], mut out: OutWriter, mut wfiles: WriteFileTable, mut shared: VmSharedState) -> StreamResult needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
+    out.sep = sep_byte(cfg.sep)
     match run_fast_plan(prog, cfg, files, mut out)? {
         .Some(res) => {
             let _ = out.flush()?
@@ -283,6 +284,7 @@ priv fn run_single_stream_with(prog: Program, cfg: CliConfig, files: [str], mut 
 
 /// Runs the parsed program over `files` on one output writer with its own `w` file table.
 priv fn run_single_stream(prog: Program, cfg: CliConfig, files: [str], mut out: OutWriter) -> StreamResult needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
+    out.sep = sep_byte(cfg.sep)
     match run_fast_plan(prog, cfg, files, mut out)? {
         .Some(res) => {
             let _ = out.flush()?

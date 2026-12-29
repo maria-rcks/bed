@@ -123,18 +123,21 @@ priv fn io_write_stderr_or_fail(data: [u8]) needs { SedHost } fails { SedError }
 }
 
 /// What GNU sed says when standard output refuses `data` after taking `sent` bytes. It writes a
-/// line's text and its newline as two items through a 4096-byte buffer, so the item it names is
+/// record's text and its separator as two items through a 4096-byte buffer, so the item it names is
 /// the first one that doesn't fit; output that fits entirely fails at the last flush.
-priv fn write_failure(sent: u64, data: [u8], kind: std.sys.IoKind, name: str) -> str {
+priv fn write_failure(sent: u64, data: [u8], next: [u8], sep: u8, kind: std.sys.IoKind, name: str) -> str {
     let why: str = original.words_for(kind)
     // By then GNU has forgotten what the file is called.
     let last: str = if name == "stdout" { name } else { "<unknown>" }
-    if sent + data.len < OUT_BLOCK || (sent + data.len == OUT_BLOCK && std.bytes.find_byte(data, 0u64, data.len, 10u8) < data.len) { return "couldn't flush $last: $why" }
+    if sent + data.len < OUT_BLOCK || (sent + data.len == OUT_BLOCK && next.len == 0u64 && std.bytes.find_byte(data, 0u64, data.len, sep) < data.len) { return "couldn't flush $last: $why" }
     let room: u64 = 4096u64 - sent % 4096u64
     let at: u64 = 0u64
-    while at < data.len {
-        let end: u64 = std.bytes.find_byte(data, at, data.len, '\n')
+    while at < data.len || (at == data.len && next.len > 0u64) {
+        let end: u64 = std.bytes.find_byte(data, at, data.len, sep)
         let text: u64 = end - at
+        // A failed block can split a record or end just before it. Count the rest
+        // of that record without copying a potentially long line into the buffer.
+        if end == data.len { text += std.bytes.find_byte(next, 0u64, next.len, sep) }
         if text > room || text == OUT_BLOCK { return if text == 1u64 { "couldn't write 1 item to $name: $why" } else { "couldn't write $text items to $name: $why" } }
         room -= text
         if room == 0u64 { return "couldn't write 1 item to $name: $why" }
@@ -188,6 +191,7 @@ pub struct OutWriter {
     /// Bytes standard output has accepted so far.
     sent: u64 = 0u64,
     pace: OutPace = .Bulk,
+    sep: u8 = '\n',
     /// The file being written, as messages name it.
     name: str = "",
     /// Set when the original has to do the rest of the input.
@@ -253,7 +257,7 @@ priv fn OutWriter.write_file(mut w: OutWriter, data: [u8]) needs { std.sys.Fs } 
             let kept: u64 = try { std.sys.Fs.stat_fd(fds[0])?.len } catch { std.sys.IoError { .. } => w.sent }
             let block: u64 = std.num.max(kept, w.sent) / OUT_BLOCK * OUT_BLOCK
             let from: u64 = std.num.min(if block > w.sent { block - w.sent } else { 0u64 }, data.len)
-            fail make_error_code(write_failure(w.sent + from, data[from..data.len], kind, w.name), 4u8)
+            fail make_error_code(write_failure(w.sent + from, data[from..data.len], b"", w.sep, kind, w.name), 4u8)
         },
     }
     w.sent += data.len
@@ -278,7 +282,7 @@ pub fn OutWriter.write_bytes(mut w: OutWriter, data: [u8]) -> WriteStatus needs 
         let take: u64 = std.num.min(OUT_BLOCK - w.buf.len(), rest.len)
         w.buf.push_bytes(rest[0u64..take])
         rest = rest[take..rest.len]
-        if rest.len > 0u64 { let _ = w.flush()? }
+        if rest.len > 0u64 { let _ = w.flush_before(rest)? }
     }
     if rest.len > 0u64 {
         let full: u64 = (rest.len - 1u64) / OUT_BLOCK * OUT_BLOCK
@@ -294,7 +298,7 @@ pub fn OutWriter.write_bytes(mut w: OutWriter, data: [u8]) -> WriteStatus needs 
             }
         } catch {
             // A line can extend beyond the failed block. GNU names its full text length.
-            std.sys.IoError { kind, .. } => fail make_error_code(write_failure(w.sent + at, rest[at..rest.len], kind, "stdout"), 4u8),
+            std.sys.IoError { kind, .. } => fail make_error_code(write_failure(w.sent + at, rest[at..rest.len], b"", w.sep, kind, "stdout"), 4u8),
         }
         w.sent += full
         w.buf.push_bytes(rest[full..rest.len])
@@ -306,6 +310,10 @@ pub fn OutWriter.write_bytes(mut w: OutWriter, data: [u8]) -> WriteStatus needs 
 /// Empties the buffer into the sink. The buffer is cleared either way; a pipe that closed on
 /// stdout latches `broken_pipe` so the next write answers without touching the kernel.
 pub fn OutWriter.flush(mut w: OutWriter) -> WriteStatus needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    w.flush_before(b"")?
+}
+
+priv fn OutWriter.flush_before(mut w: OutWriter, next: [u8]) -> WriteStatus needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
     if w.sink is .Buffer { return .Ok }
     if w.broken_pipe { return .BrokenPipe }
     if w.buf.len() == 0u64 { return .Ok }
@@ -314,7 +322,7 @@ pub fn OutWriter.flush(mut w: OutWriter) -> WriteStatus needs { std.sys.Fs, std.
             std.sys.Stdio.write_out(w.buf.view_of())?
         } catch {
             std.sys.IoError { kind, .. } => {
-                let msg: str = write_failure(w.sent, w.buf.view_of(), kind, "stdout")
+                let msg: str = write_failure(w.sent, w.buf.view_of(), next, w.sep, kind, "stdout")
                 w.buf.clear()
                 fail make_error_code(msg, 4u8)
             },

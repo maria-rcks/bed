@@ -42,6 +42,8 @@ printf 'ab\nc\0d\nef\n' > nul; SED 's/\(.*\)/\U\1/' nul nul | od -c
 (ulimit -n 3; cat mid | SED 's/\w/X/' | md5sum); (ulimit -n 4; SED 's/\w/X/' mid | md5sum)
 (ulimit -u 1; cat mid | SED 's/\w/X/' | md5sum) 2>&1 | grep -c .
 SED 's/\w/X/' mid > /dev/full; echo $?
+BLOOD_SED_ORIGINAL=/nonexistent SED -z 's/[a-z]*_[0-9]*/X/g' mid > /dev/full; echo $?
+tr '\n' '\0' < mid | BLOOD_SED_ORIGINAL=/nonexistent SED -z 's/[a-z]*_[0-9]*/X/g' > /dev/full; echo $?
 cat one | SED 's/\w/X/' >&-; echo $?
 (ulimit -n 5; cat mid | SED 's/\w/X/' | md5sum)
 SED 's/\w/X/' <(cat mid) | md5sum
