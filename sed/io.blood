@@ -129,13 +129,13 @@ priv fn write_failure(sent: u64, data: [u8], kind: std.sys.IoKind, name: str) ->
     let why: str = original.words_for(kind)
     // By then GNU has forgotten what the file is called.
     let last: str = if name == "stdout" { name } else { "<unknown>" }
-    if sent + data.len <= 4096u64 { return "couldn't flush $last: $why" }
+    if sent + data.len < OUT_BLOCK || (sent + data.len == OUT_BLOCK && std.bytes.find_byte(data, 0u64, data.len, 10u8) < data.len) { return "couldn't flush $last: $why" }
     let room: u64 = 4096u64 - sent % 4096u64
     let at: u64 = 0u64
     while at < data.len {
         let end: u64 = std.bytes.find_byte(data, at, data.len, '\n')
         let text: u64 = end - at
-        if text > room { return if text == 1u64 { "couldn't write 1 item to $name: $why" } else { "couldn't write $text items to $name: $why" } }
+        if text > room || text == OUT_BLOCK { return if text == 1u64 { "couldn't write 1 item to $name: $why" } else { "couldn't write $text items to $name: $why" } }
         room -= text
         if room == 0u64 { return "couldn't write 1 item to $name: $why" }
         room -= 1u64
@@ -242,21 +242,6 @@ pub fn OutWriter.is_stdout(w: OutWriter) -> bool {
     w.sink is .Stdout
 }
 
-/// Writes `data` straight to the underlying sink and latches a broken pipe on stdout.
-priv fn OutWriter.raw_write(mut w: OutWriter, data: [u8]) -> WriteStatus needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
-    if w.fd_slot.is_empty_linear() {
-        try {
-            std.sys.Stdio.write_out(data)?
-        } catch {
-            std.sys.IoError { kind, .. } => fail make_error_code(write_failure(w.sent, data, kind, "stdout"), 4u8),
-        }
-        w.sent += data.len
-        return .Ok
-    }
-    w.write_file(data)?
-    .Ok
-}
-
 /// Writes `data` to the file this writer owns.
 priv fn OutWriter.write_file(mut w: OutWriter, data: [u8]) needs { std.sys.Fs } fails { SedError } {
     let fds: [std.os.Fd] = w.fd_slot.view_linear()
@@ -284,7 +269,7 @@ pub fn OutWriter.write_bytes(mut w: OutWriter, data: [u8]) -> WriteStatus needs 
     }
     if w.sink is .File {
         if w.buf.len() + data.len > IO_BUF_CAP { let _ = w.flush()? }
-        if data.len >= IO_BUF_CAP { return w.raw_write(data)? }
+        if data.len >= IO_BUF_CAP { w.write_file(data)?; return .Ok }
         w.buf.push_bytes(data)
         return .Ok
     }
@@ -297,15 +282,21 @@ pub fn OutWriter.write_bytes(mut w: OutWriter, data: [u8]) -> WriteStatus needs 
     }
     if rest.len > 0u64 {
         let full: u64 = (rest.len - 1u64) / OUT_BLOCK * OUT_BLOCK
-        if w.pace is .Blocks {
-            let at: u64 = 0u64
-            while at < full {
-                let _ = w.raw_write(rest[at..at + OUT_BLOCK])?
-                at += OUT_BLOCK
+        let at: u64 = 0u64
+        try {
+            if w.pace is .Blocks {
+                while at < full {
+                    std.sys.Stdio.write_out(rest[at..at + OUT_BLOCK])?
+                    at += OUT_BLOCK
+                }
+            } else if full > 0u64 {
+                std.sys.Stdio.write_out(rest[0u64..full])?
             }
-        } else if full > 0u64 {
-            let _ = w.raw_write(rest[0u64..full])?
+        } catch {
+            // A line can extend beyond the failed block. GNU names its full text length.
+            std.sys.IoError { kind, .. } => fail make_error_code(write_failure(w.sent + at, rest[at..rest.len], kind, "stdout"), 4u8),
         }
+        w.sent += full
         w.buf.push_bytes(rest[full..rest.len])
     }
     if w.unbuffered || w.pace is .Terminal { return w.flush()? }
