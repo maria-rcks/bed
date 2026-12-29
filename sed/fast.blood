@@ -619,6 +619,9 @@ priv fn fast_process_stream(prog: Program, plan: FastPlan, mut src: ChunkSource,
             .Stage => {
                 src.buf.consume(cut)
                 searched = blen - cut
+                // Deleting lines stages the surviving bytes alongside the input.
+                // Reuse both buffers instead of growing both for the next read.
+                if stage.len() > 0u64 && plan is .LineFilter { action: .DeleteMatch, .. } { src.large = false }
                 if !fast_flush_stage(mut stage, mut out)? {
                     st.quit = .Some(0u8)
                     st.stop = true
