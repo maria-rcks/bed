@@ -572,6 +572,8 @@ pub struct ChunkSource {
     live: bool,
     buf: std.bytes.Bytes,
     large: bool = false,
+    /// Size at open minus bytes read. Only a reservation hint, never an EOF check.
+    remaining: u64 = 0u64,
     /// What messages call it.
     name: str = "stdin",
 }
@@ -592,13 +594,17 @@ pub fn ChunkSource.open_stdin() -> ChunkSource {
 pub fn ChunkSource.open_file(path: str) -> ChunkSource needs { std.sys.Fs } fails { std.sys.IoError } {
     if path == "-" { return ChunkSource.open_stdin() }
     let fd: std.os.Fd = io_open_read_fd(path)?
-    let live: bool = try { !(std.sys.Fs.stat_fd(fd)?.kind is .File) } catch { std.sys.IoError { .. } => true }
+    let (live, remaining) = try {
+        let info: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        (!(info.kind is .File), info.len)
+    } catch { std.sys.IoError { .. } => (true, 0u64) }
     let slot: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
     slot.push_linear(move fd)
     ChunkSource {
         fd_slot: move slot,
         name: path.clone(),
         live,
+        remaining,
         buf: std.bytes.Bytes.with_capacity(IO_BUF_CAP),
     }
 }
@@ -610,9 +616,13 @@ pub fn ChunkSource.read_more(mut s: ChunkSource) -> u64 needs { std.sys.Fs, std.
     // doubling capacity for a few retained bytes. Keep room for long lines.
     let size: u64 = if s.large { LARGE_READ } else { IO_BUF_CAP }
     if s.large && s.buf.len() > size / 2u64 && s.buf.len() <= size {
-        // A long record already occupies most of a large file read. Leave
-        // room for two more reads so it needn't be copied at each doubling.
-        s.buf.reserve(2u64 * size)
+        // A long record already occupies most of a large file read. If the
+        // tail is small enough, fit it and the next EOF probe in one growth.
+        // Keep the usual two reads of headroom on large or unsized inputs.
+        let spare: u64 = if s.remaining <= 16u64 * size {
+            std.num.max(2u64 * size, s.remaining + size)
+        } else { 2u64 * size }
+        s.buf.reserve(spare)
     } else if s.buf.len() > size / 2u64 {
         s.buf.reserve(size)
     } else if !s.live {
@@ -623,12 +633,19 @@ pub fn ChunkSource.read_more(mut s: ChunkSource) -> u64 needs { std.sys.Fs, std.
             std.sys.Stdio.read_in(mut s.buf)?
         } else {
             let fds: [std.os.Fd] = s.fd_slot.view_linear()
-            std.sys.Fs.read_some(fds[0], mut s.buf)?
+            // A larger reservation must not also enlarge the output batches
+            // when a long record is followed by many ordinary lines.
+            if !s.live && s.buf.cap() > 4u64 * LARGE_READ {
+                std.sys.Fs.read_some_max(fds[0], mut s.buf, LARGE_READ)?
+            } else {
+                std.sys.Fs.read_some(fds[0], mut s.buf)?
+            }
         }
     } catch {
         std.sys.IoError { kind, .. } => fail SedError { msg: "read error on ${s.name}: ${original.words_for(kind)}", code: 4u8, reading: true },
     }
     if !s.live && got >= IO_BUF_CAP { s.large = true }
+    s.remaining -= std.num.min(got, s.remaining)
     got
 }
 
