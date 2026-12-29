@@ -627,8 +627,17 @@ pub fn ChunkSource.read_more(mut s: ChunkSource) -> u64 needs { std.sys.Fs, std.
         // Once a live record spans several reads, skip intermediate copies
         // on the next growth. Short records keep the small input buffer.
         let cap: u64 = s.buf.cap()
-        if s.live && cap >= 4u64 * size && cap <= 8u64 * LARGE_READ && cap - s.buf.len() < size {
-            s.buf.reserve(4u64 * cap - s.buf.len())
+        let limit: u64 = 8u64 * LARGE_READ
+        if s.live && cap >= 4u64 * size && cap <= limit + 2u64 * size && cap - s.buf.len() < size {
+            if 4u64 * cap == limit {
+                // Leave room for a separator and the following EOF probe
+                // before the last fourfold growth. reserve would double it.
+                let grown: std.bytes.Bytes = std.bytes.Bytes.with_capacity(limit + 2u64 * size)
+                grown.push_bytes(s.buf.view_of())
+                s.buf = move grown
+            } else {
+                s.buf.reserve(4u64 * cap - s.buf.len())
+            }
         } else {
             s.buf.reserve(size)
         }

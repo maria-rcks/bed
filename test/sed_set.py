@@ -41,7 +41,8 @@ for sep, flags in ((b"\n", []), (b"\0", ["-z"])):
 # outgrows the large input buffer. The final matching line has no separator.
 for sep, flags in ((b"\n", []), (b"\0", ["-z"])):
     block = sep.join([b"keep", b"x" * 65529 + b"foo", b"y" * 1048575 + b"foo",
-                      b"after", b"z" * 2097149 + b"foo", b"keep too", b"lastfoo"])
+                      b"after", b"z" * 2097149 + b"foo", b"keep too",
+                      b"x" * (4 * 1024 * 1024 - 3) + b"foo", b"lastfoo"])
     with open("f", "wb") as f: f.write(block)
     for script in (["/foo$/d"], ["-n", "/foo$/p"]):
         args = [*flags, *script, "f"]
