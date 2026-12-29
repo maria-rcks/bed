@@ -609,7 +609,11 @@ pub fn ChunkSource.read_more(mut s: ChunkSource) -> u64 needs { std.sys.Fs, std.
     // Count a short partial line toward the next buffer, rather than
     // doubling capacity for a few retained bytes. Keep room for long lines.
     let size: u64 = if s.large { LARGE_READ } else { IO_BUF_CAP }
-    if s.buf.len() > size / 2u64 {
+    if s.large && s.buf.len() > size / 2u64 && s.buf.len() <= size {
+        // A long record already occupies most of a large file read. Leave
+        // room for two more reads so it needn't be copied at each doubling.
+        s.buf.reserve(2u64 * size)
+    } else if s.buf.len() > size / 2u64 {
         s.buf.reserve(size)
     } else if !s.live {
         s.buf.reserve(size - s.buf.len())

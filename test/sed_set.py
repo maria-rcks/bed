@@ -37,6 +37,16 @@ for sep, flags in ((b"\n", []), (b"\0", ["-z"])):
     p = subprocess.run([NEW, *args], capture_output=True,
                        env={"LC_ALL": "C.UTF-8", "BLOOD_SED_ORIGINAL": "/dev/null/sed"})
     same(("short lines", sep), run(OLD, args), (p.returncode, p.stdout, p.stderr))
+# Keep a short line before a split suffix and another after a record that
+# outgrows the large input buffer. The final matching line has no separator.
+for sep, flags in ((b"\n", []), (b"\0", ["-z"])):
+    block = sep.join([b"keep", b"x" * 65529 + b"foo", b"y" * 1048575 + b"foo", b"after", b"lastfoo"])
+    with open("f", "wb") as f: f.write(block)
+    for script in (["/foo$/d"], ["-n", "/foo$/p"]):
+        args = [*flags, *script, "f"]
+        p = subprocess.run([NEW, *args], capture_output=True,
+                           env={"LC_ALL": "C.UTF-8", "BLOOD_SED_ORIGINAL": "/dev/null/sed"})
+        same(("split suffix", sep, script), run(OLD, args), (p.returncode, p.stdout, p.stderr))
 # The guard scans from the first non-ASCII byte. A lead byte near the end
 # of a block may need continuation bytes from the next one.
 for offset in (31, 32, 61, 62, 63, 64, 127, 4095, 65533, 65534, 131069):
