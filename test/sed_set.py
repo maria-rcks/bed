@@ -48,6 +48,10 @@ for sep, flags in ((b"\n", []), (b"\0", ["-z"])):
         p = subprocess.run([NEW, *args], capture_output=True,
                            env={"LC_ALL": "C.UTF-8", "BLOOD_SED_ORIGINAL": "/dev/null/sed"})
         same(("split suffix", sep, script), run(OLD, args), (p.returncode, p.stdout, p.stderr))
+        p = subprocess.run([NEW, *flags, *script], input=block, capture_output=True,
+                           env={"LC_ALL": "C.UTF-8", "BLOOD_SED_ORIGINAL": "/dev/null/sed"})
+        same(("split suffix pipe", sep, script), run(OLD, [*flags, *script], data=block),
+             (p.returncode, p.stdout, p.stderr))
 # The guard scans from the first non-ASCII byte. A lead byte near the end
 # of a block may need continuation bytes from the next one.
 for offset in (31, 32, 61, 62, 63, 64, 127, 4095, 65533, 65534, 131069):
