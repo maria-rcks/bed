@@ -27,6 +27,16 @@ for at in (65531, 65534, 65536, 1048574):
         p = subprocess.run([NEW, *args], capture_output=True,
                            env={"LC_ALL": "C.UTF-8", "BLOOD_SED_ORIGINAL": "/dev/null/sed"})
         same((at, script), run(OLD, args), (p.returncode, p.stdout, p.stderr))
+# The first read retains "al". The next read shares 512 KiB with those
+# two bytes and ends in another partial match surrounded by short lines.
+for sep, flags in ((b"\n", []), (b"\0", ["-z"])):
+    block = (b"x" + sep) * 32767 + b"alpha" + sep
+    block += (b"y" + sep) * 262140 + b"alpha" + sep + b"alpha"
+    with open("f", "wb") as f: f.write(block)
+    args = [*flags, "s/alpha/bravo/g", "f"]
+    p = subprocess.run([NEW, *args], capture_output=True,
+                       env={"LC_ALL": "C.UTF-8", "BLOOD_SED_ORIGINAL": "/dev/null/sed"})
+    same(("short lines", sep), run(OLD, args), (p.returncode, p.stdout, p.stderr))
 # The guard scans from the first non-ASCII byte. A lead byte near the end
 # of a block may need continuation bytes from the next one.
 for offset in (31, 32, 61, 62, 63, 64, 127, 4095, 65533, 65534, 131069):

@@ -607,11 +607,13 @@ pub fn ChunkSource.open_file(path: str) -> ChunkSource needs { std.sys.Fs } fail
 /// Appends one chunk read onto `s.buf` through `std.sys.Stdio` or `std.sys.Fs`; `0` is EOF.
 pub fn ChunkSource.read_more(mut s: ChunkSource) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
     if s.buf.len() > LONGEST { fail too_long() }
-    // A file that has filled the buffer once is a large one, and is read in larger pieces.
-    // A short partial line can share the input buffer with the next pipe
-    // read. Grow for long records before the available space gets small.
-    if !s.live || s.buf.len() > IO_BUF_CAP / 2u64 {
-        s.buf.reserve(if s.large { LARGE_READ } else { IO_BUF_CAP })
+    // Count a short partial line toward the next buffer, rather than
+    // doubling capacity for a few retained bytes. Keep room for long lines.
+    let size: u64 = if s.large { LARGE_READ } else { IO_BUF_CAP }
+    if s.buf.len() > size / 2u64 {
+        s.buf.reserve(size)
+    } else if !s.live {
+        s.buf.reserve(size - s.buf.len())
     }
     let got: u64 = try {
         if s.fd_slot.is_empty_linear() {
