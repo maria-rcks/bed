@@ -519,6 +519,15 @@ priv fn has_lax_char(s: [u8]) -> bool {
 /// Where the first such character at or after `from` starts, or `s.len`.
 priv fn find_lax_char(s: [u8], from: u64) -> u64 {
     let i: u64 = from
+    // No byte below ED can start a lax sequence. Skip the leading blocks
+    // without such bytes, then use the exact masks for the rest.
+    while s.len - i >= 128u64 {
+        let block: [u8] = s[i..i + 128u64]
+        let left: simd<bool, 32> = (std.simd.u8x32.load(block, 0u64) >= 237u8) | (std.simd.u8x32.load(block, 32u64) >= 237u8)
+        let right: simd<bool, 32> = (std.simd.u8x32.load(block, 64u64) >= 237u8) | (std.simd.u8x32.load(block, 96u64) >= 237u8)
+        if (left | right).bitmask() != 0u32 { break }
+        i += 128u64
+    }
     // Only ED and F4..FD can start a lax sequence. Check candidates against
     // the full slice so their continuation bytes can cross a block boundary.
     let lo: simd<u8, 32> = std.simd.u8x32.splat(244u8)
