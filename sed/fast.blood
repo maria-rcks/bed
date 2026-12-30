@@ -607,16 +607,15 @@ priv fn fast_process_stream(prog: Program, plan: FastPlan, mut src: ChunkSource,
             let used: u64 = if end < cut { end + 1u64 } else { end }
             let hit: bool = std.bytes.eq(src.buf.view_range(end - suffix.len, end), suffix)
             if hit != (plan is .LineFilter { action: .DeleteMatch, .. }) {
-                let more: u64 = saved + end
+                let total: u64 = saved + end
                 let status: WriteStatus = .Ok
                 for piece in pieces {
                     let len: u64 = piece.len() - suffix.len
-                    more -= len
-                    status = out.write_piece(piece.view_range(0u64, len), more)?
+                    status = out.write_piece(piece.view_range(0u64, len), total)?
                     if !(status is .Ok) { break }
                 }
                 st.pend = end == cut
-                if status is .Ok { status = out.write_bytes(src.buf.view_range(0u64, used))? }
+                if status is .Ok { status = out.write_piece(src.buf.view_range(0u64, used), total)? }
                 if !(status is .Ok) {
                     st.quit = .Some(0u8)
                     st.stop = true

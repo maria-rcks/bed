@@ -1,6 +1,6 @@
 """Fixed cases, complete within their bounds: `text.*text` over every short line of a few characters, whole and broken,
 and edits of files with an access list or another attribute. sed_set.py OLD NEW"""
-import itertools, os, subprocess, sys, tempfile
+import itertools, os, resource, signal, subprocess, sys, tempfile
 OLD, NEW = [os.path.abspath(x) for x in sys.argv[1:3]]; os.chdir(tempfile.mkdtemp()); n = bad = 0
 def run(b, a, env="C.UTF-8", data=None): p = subprocess.run(["sed", *a], executable=b, input=data, capture_output=True, env={"PATH": "/usr/bin:/bin", "LC_ALL": env}); return p.returncode, p.stdout, p.stderr
 def same(what, x, y):
@@ -53,6 +53,19 @@ for sep, flags in ((b"\n", []), (b"\0", ["-z"])):
                            env={"LC_ALL": "C.UTF-8", "BLOOD_SED_ORIGINAL": "/dev/null/sed"})
         same(("split suffix pipe", sep, script), run(OLD, [*flags, *script], data=block),
              (p.returncode, p.stdout, p.stderr))
+    # A later piece fails after earlier writes succeeded. GNU names the
+    # entire record and leaves exactly the accepted prefix on disk.
+    results = []
+    for binary in (OLD, NEW):
+        with tempfile.TemporaryFile() as out:
+            p = subprocess.run(["sed", *flags, "/foo$/d"], executable=binary, input=block,
+                               stdout=out, stderr=subprocess.PIPE,
+                               env={"LC_ALL": "C.UTF-8", "BLOOD_SED_ORIGINAL": "/dev/null/sed"},
+                               preexec_fn=lambda: (signal.signal(signal.SIGXFSZ, signal.SIG_IGN),
+                                                   resource.setrlimit(resource.RLIMIT_FSIZE, (600000, 600000))))
+            out.seek(0)
+            results.append((p.returncode, out.read(), p.stderr))
+    same(("partial split write", sep), *results)
 # The guard scans from the first non-ASCII byte. A lead byte near the end
 # of a block may need continuation bytes from the next one.
 for offset in (31, 32, 61, 62, 63, 64, 127, 4095, 65533, 65534, 131069):
@@ -94,7 +107,6 @@ for join in ("H;x;", "H;$!d;x;", "G;", "h;G;", "x;G;", "N;", "$!N;", "H;g;", "H;
             for z in (["-z"], ["-z", "-n"], []):
                 q = [*z, join + change + (";p" if "-n" in z else "")]; [same((q, l, f), run(OLD, [*q, *f], l), run(NEW, [*q, *f], l)) for f in (["z1"], ["z1", "z2"], ["-s", "z1", "z2"], ["z3", "z4"])]; same((q, l, "pipe"), run(OLD, q, l, b"s"), run(NEW, q, l, b"s"))
 # little room on the stack, and an original that isn't there: all of the output or none of it, and one sentence
-import resource
 open("g", "w").write("".join(f"line {i} of text\n" for i in range(100000)) + "caf\u00e9\n")
 for s in ("s/\\w/X/", "s/some/S/", "s/\\(t.*\\)/<\\1>/"):
     for k in (64, 128, 512): same((s, "stack", k), *(((p.returncode, p.stdout, p.stderr) for p in (subprocess.run(["sed", s, "g"], executable=b, capture_output=True, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_STACK, (k << 10, k << 10))) for b in (OLD, NEW)))))

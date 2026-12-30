@@ -125,7 +125,7 @@ priv fn io_write_stderr_or_fail(data: [u8]) needs { SedHost } fails { SedError }
 /// What GNU sed says when standard output refuses `data` after taking `sent` bytes. It writes a
 /// record's text and its separator as two items through a 4096-byte buffer, so the item it names is
 /// the first one that doesn't fit; output that fits entirely fails at the last flush.
-priv fn write_failure(sent: u64, data: [u8], next: [u8], more: u64, sep: u8, kind: std.sys.IoKind, name: str) -> str {
+priv fn write_failure(sent: u64, data: [u8], next: [u8], total: u64, sep: u8, kind: std.sys.IoKind, name: str) -> str {
     let why: str = original.words_for(kind)
     // By then GNU has forgotten what the file is called.
     let last: str = if name == "stdout" { name } else { "<unknown>" }
@@ -137,7 +137,12 @@ priv fn write_failure(sent: u64, data: [u8], next: [u8], more: u64, sep: u8, kin
         let text: u64 = end - at
         // A failed block can split a record or end just before it. Count the rest
         // of that record without copying a potentially long line into the buffer.
-        if end == data.len { text += std.bytes.find_byte(next, 0u64, next.len, sep) + more }
+        if total > 0u64 && (next.len == 0u64 || end == data.len) {
+            // A buffered block may start with records before the split one.
+            text = total
+        } else if end == data.len {
+            text += std.bytes.find_byte(next, 0u64, next.len, sep)
+        }
         if text > room || text == OUT_BLOCK { return if text == 1u64 { "couldn't write 1 item to $name: $why" } else { "couldn't write $text items to $name: $why" } }
         room -= text
         if room == 0u64 { return "couldn't write 1 item to $name: $why" }
@@ -269,9 +274,9 @@ pub fn OutWriter.write_bytes(mut w: OutWriter, data: [u8]) -> WriteStatus needs 
     w.write_piece(data, 0u64)?
 }
 
-/// For a split record on stdout, more counts text beyond data that
-/// belongs to the same record. GNU reports its full length on failure.
-pub fn OutWriter.write_piece(mut w: OutWriter, data: [u8], more: u64) -> WriteStatus needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+/// For a split record on stdout, total counts all its text, including
+/// earlier pieces. GNU reports this length even after a partial write.
+pub fn OutWriter.write_piece(mut w: OutWriter, data: [u8], total: u64) -> WriteStatus needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
     if data.len == 0u64 { return .Ok }
     if w.sink is .Buffer {
         w.buf.push_bytes(data)
@@ -288,7 +293,7 @@ pub fn OutWriter.write_piece(mut w: OutWriter, data: [u8], more: u64) -> WriteSt
         let take: u64 = std.num.min(OUT_BLOCK - w.buf.len(), rest.len)
         w.buf.push_bytes(rest[0u64..take])
         rest = rest[take..rest.len]
-        if rest.len > 0u64 { let _ = w.flush_before(rest, more)? }
+        if rest.len > 0u64 { let _ = w.flush_before(rest, total)? }
     }
     if rest.len > 0u64 {
         let full: u64 = (rest.len - 1u64) / OUT_BLOCK * OUT_BLOCK
@@ -304,7 +309,7 @@ pub fn OutWriter.write_piece(mut w: OutWriter, data: [u8], more: u64) -> WriteSt
             }
         } catch {
             // A line can extend beyond the failed block. GNU names its full text length.
-            std.sys.IoError { kind, .. } => fail make_error_code(write_failure(w.sent + at, rest[at..rest.len], b"", more, w.sep, kind, "stdout"), 4u8),
+            std.sys.IoError { kind, .. } => fail make_error_code(write_failure(w.sent + at, rest[at..rest.len], b"", total, w.sep, kind, "stdout"), 4u8),
         }
         w.sent += full
         w.buf.push_bytes(rest[full..rest.len])
@@ -319,7 +324,7 @@ pub fn OutWriter.flush(mut w: OutWriter) -> WriteStatus needs { std.sys.Fs, std.
     w.flush_before(b"", 0u64)?
 }
 
-priv fn OutWriter.flush_before(mut w: OutWriter, next: [u8], more: u64) -> WriteStatus needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+priv fn OutWriter.flush_before(mut w: OutWriter, next: [u8], total: u64) -> WriteStatus needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
     if w.sink is .Buffer { return .Ok }
     if w.broken_pipe { return .BrokenPipe }
     if w.buf.len() == 0u64 { return .Ok }
@@ -328,7 +333,7 @@ priv fn OutWriter.flush_before(mut w: OutWriter, next: [u8], more: u64) -> Write
             std.sys.Stdio.write_out(w.buf.view_of())?
         } catch {
             std.sys.IoError { kind, .. } => {
-                let msg: str = write_failure(w.sent, w.buf.view_of(), next, more, w.sep, kind, "stdout")
+                let msg: str = write_failure(w.sent, w.buf.view_of(), next, total, w.sep, kind, "stdout")
                 w.buf.clear()
                 fail make_error_code(msg, 4u8)
             },
