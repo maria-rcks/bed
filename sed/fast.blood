@@ -545,10 +545,26 @@ priv fn fast_process_stream(prog: Program, plan: FastPlan, mut src: ChunkSource,
     // GNU sed prints nothing of a line that it couldn't read to its end.
     let needle: std.bytes.Bytes = if src.live { std.bytes.Bytes.new() } else { fast_only_needle(prog) }
     let loose: u64 = if src.live { 0u64 } else { fast_loose_width(prog, plan, needle.view_of(), st.sep) }
+    // A literal suffix decides the fate of a whole record. Keep long pipe
+    // records in pieces until then, without copying each growing prefix.
+    let suffix: [u8] = match plan {
+        .LineFilter { re, action } => {
+            let rid: u64 = re.raw.to_u64()
+            if src.live && out.is_stdout() && !out.unbuffered && !(out.pace is .Terminal)
+                && prog.guard is .None && fast_prefilter_usable(prog, rid, st.sep)
+                && prog.regexes[rid].trim_mode == 5u8 {
+                prog.regexes[rid].trim_table.view_of()
+            } else { b"" }
+        },
+        _ => b"",
+    }
+    let pieces: Vec<std.bytes.Bytes> = []
+    let saved: u64 = 0u64
     // Bytes in `src.buf[0..searched]` are already known to contain no `st.sep`.
     let searched: u64 = 0u64
     loop {
         if !eof {
+            if saved + src.buf.len() > LONGEST { fail too_long() }
             let got: u64 = src.read_more()?
             if got == 0u64 {
                 eof = true
@@ -566,6 +582,16 @@ priv fn fast_process_stream(prog: Program, plan: FastPlan, mut src: ChunkSource,
                 let part: u64 = if loose == 0u64 { 0u64 } else { fast_loose_cut(needle.view_of(), src.buf.view_of(), loose) }
                 if part == 0u64 {
                     searched = blen
+                    if suffix.len > 0u64 && suffix.len <= IO_BUF_CAP && !st.pend
+                        && blen > 3u64 * IO_BUF_CAP && src.buf.cap() - blen < IO_BUF_CAP {
+                        // Leave a whole candidate suffix in the next piece,
+                        // even if the next byte is a separator or EOF.
+                        let tail: std.bytes.Bytes = std.bytes.Bytes.with_capacity(LARGE_READ)
+                        tail.push_bytes(src.buf.view_range(blen - suffix.len, blen))
+                        pieces.push(std.mem.replace(mut src.buf, move tail))
+                        saved += blen - suffix.len
+                        searched = suffix.len
+                    }
                     continue
                 }
                 // Use the same in-buffer transforms as complete lines. The retained
@@ -575,6 +601,34 @@ priv fn fast_process_stream(prog: Program, plan: FastPlan, mut src: ChunkSource,
             } else {
                 cut = back
             }
+        }
+        if saved > 0u64 {
+            let end: u64 = std.bytes.find_byte(src.buf.view_of(), searched, cut, st.sep)
+            let used: u64 = if end < cut { end + 1u64 } else { end }
+            let hit: bool = std.bytes.eq(src.buf.view_range(end - suffix.len, end), suffix)
+            if hit != (plan is .LineFilter { action: .DeleteMatch, .. }) {
+                let more: u64 = saved + end
+                let status: WriteStatus = .Ok
+                for piece in pieces {
+                    let len: u64 = piece.len() - suffix.len
+                    more -= len
+                    status = out.write_piece(piece.view_range(0u64, len), more)?
+                    if !(status is .Ok) { break }
+                }
+                st.pend = end == cut
+                if status is .Ok { status = out.write_bytes(src.buf.view_range(0u64, used))? }
+                if !(status is .Ok) {
+                    st.quit = .Some(0u8)
+                    st.stop = true
+                    break
+                }
+            }
+            pieces.clear()
+            saved = 0u64
+            src.buf.consume(used)
+            blen -= used
+            cut -= used
+            if cut == 0u64 { searched = blen; continue }
         }
         let reach: u64 = guard_reach(prog.guard, src.buf.view_range(0u64, cut), st.sep)
         if reach < cut {
