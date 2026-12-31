@@ -91,6 +91,21 @@ priv fn after_times(pat: [u8], from: u64, basic: bool, most: u64) -> Option<u64>
     .Some(i + 1u64)
 }
 
+/// A character of words that can only stand for itself.
+priv fn plain_word_sign(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+/// Whether the sign at `at` is one of words that is there exactly once: no repeat follows it.
+priv fn word_sign_once(pat: [u8], at: u64, basic: bool) -> bool {
+    if at >= pat.len || !plain_word_sign(pat[at]) { return false }
+    let i: u64 = at + 1u64
+    if i >= pat.len { return true }
+    if pat[i] == '*' { return false }
+    let escaped: bool = pat[i] == '\\' && i + 1u64 < pat.len
+    if escaped != basic { return true }
+    let c: u8 = if escaped { pat[i + 1u64] } else { pat[i] }
+    !(c == '+' || c == '?' || c == '{')
+}
+
 priv fn surely_accepted(pat: [u8], basic: bool, icase: bool) -> bool {
     let i: u64 = 0u64
     let before: Before = .Nothing
@@ -101,7 +116,11 @@ priv fn surely_accepted(pat: [u8], basic: bool, icase: bool) -> bool {
     // Whether there is a `^` or `$`, and a choice outside of all groups.
     let anchored: bool = false
     let split: bool = false
+    // Whether the sign just before is one of words that stands for itself, without a repeat.
+    let word: bool = false
     while i < pat.len {
+        let after_word: bool = word
+        word = false
         let escaped: bool = pat[i] == '\\'
         if escaped && i + 1u64 >= pat.len { return false }
         let c: u8 = if escaped { pat[i + 1u64] } else { pat[i] }
@@ -138,7 +157,14 @@ priv fn surely_accepted(pat: [u8], basic: bool, icase: bool) -> bool {
         }
         if escaped {
             group = 0u64
-            // A `\1` in the pattern itself, the edges of words and the ends of the text have rules in GNU's
+            // Right beside a letter that must be there, an edge of a word is just that: what is on its other
+            // side isn't one of a word.
+            if ((c == 'b' || c == '<') && word_sign_once(pat, next, basic)) || ((c == 'b' || c == '>') && after_word) {
+                before = .Edge
+                i = next
+                continue
+            }
+            // A `\1` in the pattern itself, other edges of words and the ends of the text have rules in GNU's
             // engines that nobody can say in a sentence.
             if (c >= '1' && c <= '9') || c == 'b' || c == 'B' || c == '<' || c == '>' || c == 96u8 || c == 39u8 { return false }
             if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '0' {
@@ -168,7 +194,10 @@ priv fn surely_accepted(pat: [u8], basic: bool, icase: bool) -> bool {
             if c == '$' && next < pat.len { return false }
             anchored = true
             before = .Edge
-        } else { before = .Item }
+        } else {
+            before = .Item
+            word = plain_word_sign(c)
+        }
         group = 0u64
         i = next
     }

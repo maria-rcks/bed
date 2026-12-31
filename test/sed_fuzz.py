@@ -3,7 +3,7 @@ sed_fuzz.py NEW SECONDS WORKERS [SEED]
 Input arrives as a file, a pipe or a shared file, whose leftover offset is compared too."""
 import sys,os,random,subprocess,time,tempfile,shutil,multiprocessing as mp
 NEW=sys.argv[1]; SECS=float(sys.argv[2]); W=int(sys.argv[3]); SEED=int(sys.argv[4]) if len(sys.argv)>4 else int(time.time())
-O='/usr/bin/sed'
+O='/usr/bin/sed'; EDGES=float(os.environ.get('EDGES','.06'))
 WORDS=['a','ab','foo','bar','x','  ','\t','é','日本','😀','A','Foo','1','23','/','.','*','[x]','$','^','\\','&','}',';','a,b','k=v','#','\x7f']
 def line(r):
     s=''.join(r.choice(WORDS) for _ in range(r.randint(0,7))).encode()
@@ -27,7 +27,13 @@ def data(r):
     return b'\n'.join(b)+(b'' if r.random()<.3 else b'\n')
 def atom(r,ere):
     return r.choice(['a','b','o','foo','x','1',' ','=',',','.','[a-z]','[0-9]','[^a]','[^,]','[ab]','[[:space:]]','[[:alpha:]]','[]x]','[a\\]','\\.','\\/','\\*','\\t','\\s','\\w','\\S','\\b','é','日','\\$','\\[','&','-','#','%'] + (['(a|b)','(foo)','(a*)','a|x','(x|xa)(b*)'] if ere else ['\\(a\\|b\\)','\\(foo\\)','\\(a*\\)','+','?','|','{','\\(x\\)\\(b*\\)']))
+def edges(r,ere):
+    # Edges of words, mostly beside a letter that must be there.
+    o,c,b=('(',')','') if ere else ('\\(','\\)','\\'); w=lambda: r.choice(['a','foo','x','A','1','b','bar','_','ab'])
+    e=lambda q: r.choice([q,q,'\\b'])
+    return r.choice([lambda:e('\\<')+w()+e('\\>'),lambda:e('\\<')+w(),lambda:w()+e('\\>'),lambda:e('\\<')+o+w()+b+'|'+w()+c+e('\\>'),lambda:o+e('\\<')+w()+c+atom(r,ere),lambda:w()+e('\\>')+atom(r,ere)+e('\\<')+w(),lambda:e('\\<')+w()+r.choice(['*',b+'+',b+'?',b+'{0,2'+b+'}'])+atom(r,ere),lambda:'.*'+e('\\<')+w(),lambda:'^'+e('\\<')+w()+e('\\>')+'$',lambda:e('\\<')+w()+e('\\>')+b+'|'+w(),lambda:w()+e('\\>')+e('\\<')+w()])()
 def rx(r,ere):
+    if r.random()<EDGES: return edges(r,ere)
     if r.random()<.06:
         o,c,b=('(',')','') if ere else ('\\(','\\)','\\'); q=lambda: r.choice(['*',b+'+',b+'?',b+'{1,2'+b+'}',b+'{0,3'+b+'}','',''])
         return r.choice(['','^'])+o+r.choice(['é*','é'+b+'?'+b+'|a','日*é*','a*','ab','a*b*','a'+b+'|','x*'+b+'|b',o+'a*'+c+'b','[a-z]*',' *','.*,','b'+b+'?'])+c+q()+r.choice(['','x','[^a]','b',',','$'])+r.choice(['',o+'a*'+c+q()])
