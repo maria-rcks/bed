@@ -79,12 +79,18 @@ pub fn put_char(wc: u32, mut out: [u8; 6]) -> u64 {
         out[2] = (0x80u32 | (wc & 0x3f)).to_u8()
         return 3
     }
-    if wc > 0x10ffff { return 0 }
-    out[0] = (0xf0u32 | (wc >> 18u32)).to_u8()
-    out[1] = (0x80u32 | ((wc >> 12u32) & 0x3f)).to_u8()
-    out[2] = (0x80u32 | ((wc >> 6u32) & 0x3f)).to_u8()
-    out[3] = (0x80u32 | (wc & 0x3f)).to_u8()
-    4
+    // glibc still writes what UTF-8 once had room for, up to six bytes.
+    if wc > 0x7fffffff { return 0 }
+    let n: u64 = if wc < 0x200000 { 4u64 } else if wc < 0x4000000 { 5u64 } else { 6u64 }
+    let rest: u32 = wc
+    let i: u64 = n
+    while i > 1 {
+        i -= 1
+        out[i] = (0x80u32 | (rest & 0x3f)).to_u8()
+        rest = rest >> 6u32
+    }
+    out[0] = ((if n == 4 { 0xf0u32 } else if n == 5 { 0xf8u32 } else { 0xfcu32 }) | rest).to_u8()
+    n
 }
 
 /// The number of the class called `name`.

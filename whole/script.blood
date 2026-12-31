@@ -602,8 +602,11 @@ pub fn read_script(mut f: Files, mut o: Options, mut r: Reader, mut p: Program) 
 
 priv fn unknown(f: Files, r: Reader, mut p: Program, c: i32) needs { host.HostSys } fails { Stop } {
     let b: std.bytes.Bytes = text("unknown command: `")
-    b.push_byte(c.to_u8())
-    b.push_byte(39u8)
+    // In C the message ends at a NUL.
+    if c != 0 {
+        b.push_byte(c.to_u8())
+        b.push_byte(39u8)
+    }
     p.place.at = r.pos
     refuse(f, p.place, b)?
 }
