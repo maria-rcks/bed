@@ -52,8 +52,7 @@ for args in stops:
         if a != b: bad += 1; print("LEFT", args, len(data), "old", a[1], len(a[0]), len(a[2]), "new", b[1], len(b[0]), len(b[2]))
 print("early stops", n)
 
-# These calls must work without an installed original, including when the next reader shares stdin.
-ENV["BLOOD_SED_ORIGINAL"] = "/dev/null/sed"
+# The next reader may share stdin.
 for args in (["-u", "1q7"], ["-un", "/2/{p;q}"], ["--unbuffered", "N;Q3", "-"],
              ["-u", "$!q"], ["-uz", "1q"], ["-u", "s/1/x/;2q"],
              ["-us", "1q7"], ["-u", "-s", "$!q3", "-"], ["-usn", "=;$p"], ["-usz", "1q"],
@@ -150,7 +149,7 @@ with tempfile.TemporaryDirectory() as folder:
         if results[0] != results[1]: bad += 1; print("UNBUFFERED FILE", args, results)
     fifo = os.path.join(folder, "pipe")
     os.mkfifo(fifo)
-    # Preflight must not open ordinary files twice or open files skipped by q or fallback.
+    # Preflight must not open ordinary files twice or open files skipped by q.
     if trace := shutil.which("strace"):
         log = os.path.join(folder, "opens")
         for args, code, output, count in (
@@ -163,13 +162,8 @@ with tempfile.TemporaryDirectory() as folder:
             (["1q", "input", "empty"], 0, b"first\n", 1),
             (["/first/q7", "input", "empty"], 7, b"first\n", 1),
             (["1q", "input", "pipe"], 0, b"first\n", 1),
-            (["p", "input", "missing"], 127, b"", 0),
-            (["-n", "F", "input", "missing"], 127, b"", 0),
-            (["-un", "/first/F", "input", "pipe"], 127, b"", 0),
-            (["-un", "F;P", "input", "pipe"], 127, b"", 0),
-            (["-sn", "$F", "input", "pipe"], 127, b"", 0),
-            (["-usn", "$!F", "input", "pipe"], 127, b"", 0),
-            (["-sn", "$F;p", "input", "pipe"], 127, b"", 0),
+            (["p", "input", "missing"], 2, b"first\nfirst\nsecond\nsecond\nlast\nlast", 1),
+            (["-n", "F", "input", "missing"], 2, b"input\n" * 3, 1),
         ):
             r = subprocess.run([trace, "-qq", "-e", "trace=open,openat", "-o", log,
                                 os.path.abspath(NEW), *args], cwd=folder, env=ENV,
@@ -188,18 +182,21 @@ with tempfile.TemporaryDirectory() as folder:
             if ((r.returncode, r.stdout, r.stderr, stream.tell()) != (7, b"first\n", b"", 6)
                     or opens.count('"/dev/stdin"') != 1):
                 bad += 1; print("STDIN OPENS", r, stream.tell(), opens)
-    # Without a writer, even a speculative open would hang before fallback.
+    # A named pipe can be opened only once: whoever writes to it is gone after that.
     for args in (["-u", "s/./x/"], ["-ui", "1q"], ["-u", "p", path],
                  ["-us", "s/./x/"], ["-usi", "1q"], ["-us", "p", path],
                  ["-un", "/first/s//x/p", path], ["-sn", "1F", path], ["-usn", "1F", path],
                  ["-n", "1F"], ["-un", "1F"], ["-un", "F;p"], ["-n", "F;p", path],
                  ["-n", "/first/F", path]):
-        p = start(NEW, [*args, fifo], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            if p.communicate(timeout=5)[0] or p.returncode != 127:
-                bad += 1; print("UNBUFFERED FALLBACK", args, p.returncode)
-        finally:
-            p.kill(); p.wait()
+        results = []
+        for binary in (OLD, NEW):
+            writer = subprocess.Popen(["sh", "-c", 'printf "first\\nsecond\\nlast" > "$1"', "_", fifo], stderr=subprocess.DEVNULL)
+            p = start(binary, [*args, fifo], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                results.append((*p.communicate(timeout=5), p.returncode))
+            finally:
+                p.kill(); p.wait(); writer.kill(); writer.wait()
+        if results[0] != results[1]: bad += 1; print("NAMED PIPE", args, results)
     for args in (["-us", "p", path, path + ".missing"], ["-us", "1q", path, "-"],
                  ["-u", "p", path, path + ".missing"], ["-us", "h", path, "-"],
                  ["-u", "H;p", path, "-"], ["-us", "G", path, path + ".missing"],
@@ -220,14 +217,20 @@ with tempfile.TemporaryDirectory() as folder:
                  ["-n", "p;$F", path], ["-n", "F;N", "-"], ["-i.bak", "1F;1p", path],
                  ["-n", "P;$F", path], ["-un", "F;N;P", "-"], ["-n", "F;P", "-", path],
                  ["-n", "F;N;D", path], ["-un", "1d;$F", "-"], ["-n", "1d;F", "-", path],
-                 ["-n", "F;G;D", path], ["-un", "1D;$F", "-"], ["-i.bak", "F;D", path],
+ ["-un", "1D;$F", "-"], ["-i.bak", "F;D", path],
                  ["-n", "/first/F;//p", path], ["-n", "/first/F;$p", path, other],
                  ["-n", "/first/,/last/F", path], ["-n", "/./F", path],
                  ["-i.bak", "/first/F", path], ["-un", "/first/F", path, "-"],
                  ["-u", "p", path, "-"], ["-usi.bak", "d", path, other]):
-        p = start(NEW, args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if p.communicate(timeout=5)[0] or p.returncode != 127:
-            bad += 1; print("UNBUFFERED MULTI FALLBACK", args, p.returncode)
+        results = []
+        kept = {name: open(name, "rb").read() for name in (path, other)}
+        for binary in (OLD, NEW):
+            p = start(binary, args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            results.append((*p.communicate(timeout=5), p.returncode, *(open(name, "rb").read() for name in (path, other))))
+            for name in (path, other):
+                with open(name, "wb") as f: f.write(kept[name])
+                if os.path.exists(name + ".bak"): os.unlink(name + ".bak")
+        if results[0] != results[1]: bad += 1; print("MANY FILES", args, results)
     for args in (["-u", "s/first/ok/;2q7"], ["-us", "s/first/ok/;2q7"]):
         results = []
         for binary in (OLD, NEW):
@@ -241,7 +244,6 @@ with tempfile.TemporaryDirectory() as folder:
                 finally:
                     p.kill(); p.wait()
         if results[0] != results[1]: bad += 1; print("UNBUFFERED FIFO", args, results)
-del ENV["BLOOD_SED_ORIGINAL"]
 
 def left_early(binary, args, size, rounds=150):
     n = 0

@@ -132,7 +132,7 @@ SED -i 'y/ab/ba/' a""".split("\n")]
 
 # A bracketed period is literal in byte locales. Block fallback so GNU can't mask a handoff.
 CASES += [(r"printf ': .4g\n:.4g :x4g :.4g\n\377:.4g' > table.py; chmod 640 table.py",
-           f"export LC_ALL={locale} BLOOD_SED_ORIGINAL=/dev/null/sed; SED {flag} 's/:[.]4g/:.5g/g' table.py")
+           f"export LC_ALL={locale}; SED {flag} 's/:[.]4g/:.5g/g' table.py")
           for locale in ("C", "POSIX") for flag in ("-i", "-i.bak")]
 
 def compare(c):
@@ -218,7 +218,7 @@ for blocked in (False, True):
     args = ["strace", "-qq", "-o", "/dev/null", "-e", "inject=rename:error=ENOSPC:when=2"]
     if blocked: args += ["-e", "inject=renameat2:error=EEXIST:when=1"]
     r = subprocess.run([*args, NEW, "-i.bak", "s/old/new/", "f"], cwd=p,
-                       env={**ENV, "BLOOD_SED_ORIGINAL": "/dev/null/sed"}, capture_output=True)
+                       env={**ENV}, capture_output=True)
     name = "f.bak" if blocked else "f"
     message = b"Cannot restore f from f.bak" if blocked else b"Restored f from f.bak"
     if (r.returncode != 4 or r.stdout or b"No space left on device" not in r.stderr or message not in r.stderr

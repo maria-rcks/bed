@@ -8,7 +8,7 @@ curl -fsSL https://ftp.gnu.org/gnu/sed/sed-4.9.tar.xz | tar -xJ
 cd sed-4.9 && ./configure -q > configure.out 2>&1 && make -j8 > make.out 2>&1 && cd ..
 rm -rf ours && cp -a sed-4.9 ours && cp "$n" ours/sed/sed && touch -d '+1 hour' ours/sed/sed
 for k in sed-4.9 ours; do
-  (cd $k; BLOOD_SED_ORIGINAL="$w/sed-4.9/sed/sed" make -j8 check $([ $k = ours ] && echo "-o sed/sed") > check.out 2>&1 || true
+  (cd $k; make -j8 check $([ $k = ours ] && echo "-o sed/sed") > check.out 2>&1 || true
    echo "$k: $(grep -aE '^# (TOTAL|PASS|SKIP|FAIL|ERROR)' check.out | head -5 | tr '\n' ' ')"; grep -aE '^(FAIL|ERROR):' check.out || true)
 done
 cmp -s "$n" ours/sed/sed && echo "the second line is out/sed" || { echo "make replaced out/sed: no result"; exit 1; }

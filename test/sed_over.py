@@ -1,4 +1,4 @@
-"""Going over to the original in the middle of a stream: OLD beside NEW with writers that wait,
+"""Going over to the complete path in the middle of a stream: OLD beside NEW with writers that wait,
 readers that leave, files as standard input, and a look at what stays running.
 sed_over.py OLD NEW"""
 import sys, os, subprocess, time, tempfile, concurrent.futures as cf
@@ -42,8 +42,8 @@ printf 'ab\nc\0d\nef\n' > nul; SED 's/\(.*\)/\U\1/' nul nul | od -c
 (ulimit -n 3; cat mid | SED 's/\w/X/' | md5sum); (ulimit -n 4; SED 's/\w/X/' mid | md5sum)
 (ulimit -u 1; cat mid | SED 's/\w/X/' | md5sum) 2>&1 | grep -c .
 SED 's/\w/X/' mid > /dev/full; echo $?
-BLOOD_SED_ORIGINAL=/nonexistent SED -z 's/[a-z]*_[0-9]*/X/g' mid > /dev/full; echo $?
-tr '\n' '\0' < mid | BLOOD_SED_ORIGINAL=/nonexistent SED -z 's/[a-z]*_[0-9]*/X/g' > /dev/full; echo $?
+SED -z 's/[a-z]*_[0-9]*/X/g' mid > /dev/full; echo $?
+tr '\n' '\0' < mid | SED -z 's/[a-z]*_[0-9]*/X/g' > /dev/full; echo $?
 cat one | SED 's/\w/X/' >&-; echo $?
 (ulimit -n 5; cat mid | SED 's/\w/X/' | md5sum)
 SED 's/\w/X/' <(cat mid) | md5sum
@@ -51,8 +51,7 @@ cp one ed; SED -i 's/\w/X/' ed; cat ed
 SED '2q;s/\w/X/' mid | md5sum
 SED -n '/caf\w/,+1p' mid
 SED 'y/abc/xyz/;s/\w$/!/' mid | md5sum
-cat mid | SED -n '$=;/\w/!p' | md5sum
-cat mid | BLOOD_TOOLS_OFF=1 SED 's/\w/X/' | md5sum""".split("\n")
+cat mid | SED -n '$=;/\w/!p' | md5sum""".split("\n")
 cases = []
 for l in LINES:
     if l == "/\\w/p' one": cases[-1] += "\n" + l
@@ -62,14 +61,7 @@ for c in cases:
     x, y = sh(OLD, c), sh(NEW, c)
     if (x.returncode, x.stdout, x.stderr) != (y.returncode, y.stdout, y.stderr): bad += 1; print("DIFF", c, "\n   old", x.returncode, x.stdout[-200:], x.stderr[-120:], "\n   new", y.returncode, y.stdout[-200:], y.stderr[-120:])
 print("command lines", len(cases), "different", bad)
-# all of this proves something only if NEW does the first part itself: with nothing in the original's
-# place, the lines before the odd one still come out
-own = 0; M = ENV | {"BLOOD_SED_ORIGINAL": "/nonexistent"}; FIRST = b"".join(b"Xine %d\n" % i for i in range(20000))
-for how in ("cat f | SED 's/\\w/X/'", "SED 's/\\w/X/' f", "SED 's/\\w/X/' < f", "SED -E 's/(\\w)/X/;/^$/d' f", "SED '$!s/\\w/X/' f"):
-    open("f", "wb").write(FIRST.replace(b"X", b"l") + "\u00e9\n".encode() + b"end\n"); o = subprocess.run(["bash", "-c", 'SED() { (exec -a sed "$BIN" "$@"); }; ' + how], env=M | {"BIN": NEW}, capture_output=True).stdout
-    own += o == FIRST
-print("first part done here", own, "of 5"); bad += own != 5
-# a writer that waits: every line has to come out when it does from the original, here with 4,096 bytes a line
+# a writer that waits: every line has to come out when it does from GNU sed, here with 4,096 bytes a line
 def pace(b, script, lines):
     p = subprocess.Popen(["sed", script], executable=b, env=ENV, stdin=subprocess.PIPE, stdout=subprocess.PIPE); os.set_blocking(p.stdout.fileno(), False); seen = []
     for l in lines: p.stdin.write(l); p.stdin.flush(); time.sleep(.15); seen.append(len(p.stdout.read() or b""))
@@ -78,10 +70,10 @@ a, e = b"x" * 5000 + b"\n", ("\u00e9" * 2500 + "\n").encode(); jobs = [(s, l) fo
 with cf.ThreadPoolExecutor(8) as P: res = list(P.map(lambda j: (pace(OLD, *j), pace(NEW, *j)), jobs))
 wrong = 0
 for (s, l), (x, y) in zip(jobs, res):
-    # the hand-over empties the buffer early, so the blocks end elsewhere; less than one is held back either way
+    # the change empties the buffer early, so the blocks end elsewhere; less than one is held back either way
     if x[1] != y[1] or sum(x[0]) != sum(y[0]) or any(sum(y[0][:i]) <= sum(x[0][:i]) - 4096 for i in range(len(x[0]))): wrong += 1; print("PACE", s, [len(q) for q in l], x, y)
 print("waiting writers", len(jobs), "different", wrong); bad += wrong
-# what goes wrong around the hand-over: both programs in the same trouble
+# what goes wrong around the change: both programs in the same trouble
 import socket, struct, signal, threading
 for n in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
     if signal.getsignal(n) == signal.SIG_IGN: signal.signal(n, signal.SIG_DFL)  # started in the background or by nohup: children would ignore them too
@@ -135,10 +127,6 @@ wrong = 0
 for (n, _), (x, y) in zip(T, res):
     if x != y: wrong += 1; print("TROUBLE", n, "\n   old", *(str(q)[-90:] if isinstance(q, bytes) else q for q in x), "\n   new", *(str(q)[-90:] if isinstance(q, bytes) else q for q in y))
 print("in trouble", len(T), "different", wrong); bad += wrong
-# the original, running as a child, is killed: that has to show
-r, w = os.pipe(); p = start(NEW, r); os.close(r); os.write(w, "a\n\u00e9\nb\n".encode()); time.sleep(.3); kids = [k for t in os.listdir(f"/proc/{p.pid}/task") for k in open(f"/proc/{p.pid}/task/{t}/children").read().split()]
-for k in kids: os.kill(int(k), signal.SIGKILL)
-p.wait(timeout=5); os.close(w); print("child killed:", len(kids), "ends with", p.returncode); bad += len(kids) != 1 or p.returncode != -9
 # nothing stays behind once the reader has left, even while the writer is silent
 p = subprocess.run(["bash", "-c", '(printf "a\\n\u00e9\\n"; sleep 3) | (exec -a sed "$BIN" "s/\\w/X/") | cat; echo done'], env={**ENV, "BIN": NEW}, capture_output=True, timeout=20)
 def argv(pid):
