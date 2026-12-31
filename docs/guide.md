@@ -37,4 +37,4 @@ Where GNU sed 4.9 has a mistake that changes its output, bed has it too. In the 
 
 `test/run.sh` compares both programs on random scripts and text, on broken scripts, on edits that are killed or run out of space, and on streams that change over half way.
 
-Of GNU sed's own suite 61 tests can run in our setup, and bed passes all of them, as GNU sed does. `test/gnu_suite.sh` fetches the suite and runs it.
+Of the 68 tests in GNU sed's own suite, 52 ran in the last setup and bed passed all of them, as GNU sed did. The other 16 need locales or rights that weren't there. `test/gnu_suite.sh` fetches the suite and runs it.

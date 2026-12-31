@@ -10,9 +10,10 @@ def same(what, x, y):
         bad += 1; i = next((i for i, (p, q) in enumerate(zip(x[1].split(b"\n"), y[1].split(b"\n"))) if p != q), 0)
         if bad < 12: print("DIFFERENT", what, x[0], y[0], "line", i, x[1].split(b"\n")[i][:80], y[1].split(b"\n")[i][:80], x[2][:120], y[2][:120])
 # Without it installed GNU sed reads bytes, and bed doesn't.
+own = locale.setlocale(locale.LC_ALL)
 try: locale.setlocale(locale.LC_ALL, "en_US.UTF-8"); ENGLISH = ("en_US.UTF-8",)
 except locale.Error: ENGLISH = (); print("note: en_US.UTF-8 isn't installed, so it is left out")
-locale.setlocale(locale.LC_ALL, "C")
+locale.setlocale(locale.LC_ALL, own)
 SIGNS = [b"a", b"b", b"c", "\u00e9".encode(), b"\xff", b"\xc3", b"\xf8\x88\x80\x80\x80", b"\xed\xa0\x80"]
 lines = [b"".join(t) for k in range(7) for t in itertools.product(SIGNS[:4] if k > 5 else SIGNS[:6] if k > 4 else SIGNS, repeat=k)]
 good = b"\n".join(l for l in lines if l.isascii()) + b"\n"; mixed = b"\n".join(lines) + b"\n"; WORDS = ["a", "ab", "aa", "aba", "b", "bc", "abc"]

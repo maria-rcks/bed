@@ -85,7 +85,7 @@ GNU sed 4.9 is Debian 13's. bsed is Anomaly's, from which bed is made, built fro
 
 Left out: sad and ruplacer, which ask or print a difference instead of editing a stream, and rewrites that are only a few hundred lines.
 
-Size of the program: bed 1.4 MB, GNU sed 4.9 1.1 MB, bsed 0.0.22 1.4 MB, uutils 0.3.0 3.2 MB, BusyBox 1.36.1 2.1 MB, toybox 0.8.15 0.8 MB, FreeBSD's sed 0.2 MB, Perl 5.40 4.1 MB, sd 1.0.0 2.4 MB, ripgrep 16.0.0 5.2 MB. The sizes include the libraries that only this program brings along, not the C library.
+Size of the program: bed 1.7 MB, GNU sed 4.9 1.1 MB, bsed 0.0.22 1.4 MB, uutils 0.3.0 3.2 MB, BusyBox 1.36.1 2.1 MB, toybox 0.8.15 0.8 MB, FreeBSD's sed 0.2 MB, Perl 5.40 4.1 MB, sd 1.0.0 2.4 MB, ripgrep 16.0.0 5.2 MB. The sizes include the libraries that only this program brings along, not the C library.
 
 ## How it was measured
 
