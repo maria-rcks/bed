@@ -2,7 +2,7 @@
 
 ## Build
 
-You need Linux on x86-64 with a processor that has AVX2, [Blood](https://blood-lang.org) 0.0.22, clang 16 or newer, lld, and musl's static library (`musl-tools` on Debian and Ubuntu).
+You need Linux on x86-64 with a processor that has AVX2, [Blood](https://blood-lang.org) 0.0.28, clang 16 or newer, lld, and musl's static library (`musl-tools` on Debian and Ubuntu).
 
 ```sh
 ./build          # makes out/sed
@@ -35,6 +35,6 @@ Where GNU sed 4.9 has a mistake that changes its output, bed has it too. In the 
 
 ## Tests
 
-`test/run.sh` compares both programs on random scripts and text, on broken scripts, on edits that are killed or run out of space, and on streams that change hands half way.
+`test/run.sh` compares both programs on random scripts and text, on broken scripts, on edits that are killed or run out of space, and on streams that change over half way.
 
-Of GNU sed's own suite 61 tests can run in our setup, and bed passes all of them, as GNU sed does. `test/gnu_suite.sh` fetches the suite and runs it. `test/alone.sh` checks what happens without an original; it changes `/usr/bin`, so run it only in a throwaway container.
+Of GNU sed's own suite 61 tests can run in our setup, and bed passes all of them, as GNU sed does. `test/gnu_suite.sh` fetches the suite and runs it.

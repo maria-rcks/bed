@@ -17,7 +17,7 @@ Fastest in 38 of 63 tests, tied in 15, behind in 10. Behind are the start and on
 ## Build
 
 ```sh
-./build        # needs Blood 0.0.22, clang 16 or newer, lld and musl-tools; makes out/sed
+./build        # needs Blood 0.0.28, clang 16 or newer, lld and musl-tools; makes out/sed
 ```
 
 Put it in a folder that comes first on `PATH`, or in place of `/usr/bin/sed`. It runs on x86-64 with AVX2.

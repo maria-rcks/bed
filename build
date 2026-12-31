@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds out/sed, a static program for Linux on x86-64 with AVX2. Blood gives LLVM's code, clang and lld
-# link it with musl. Needs Blood 0.0.22, clang 16 or newer, lld, and musl's static library.
+# link it with musl. Needs Blood 0.0.28, clang 16 or newer, lld, and musl's static library.
 set -euo pipefail
 cd "$(dirname "$0")"; out=out t=sed
 m=${MUSL:-/usr/lib/x86_64-linux-musl}; [ -f "$m/libc.a" ] || { echo "no libc.a in $m; install musl-tools or set MUSL" >&2; exit 1; }
@@ -13,8 +13,11 @@ flags=$(sed -n 's/^cflags: //p' "$w/$t/MANIFEST.txt" | sed 's/-fPIC/-fno-pic/')
 sed -i '/^@llvm.global_ctors = /d' "$w/$t"/*.ll
 # Its block cache reads the environment and maps 2 MB before the first allocation. For sed that
 # costs more than it gains; this is the state BLOOD_RT_NOCACHE=1 would leave.
-grep -q '^@__blood_rt_tls = .*{ i64 4294967296, ' "$w/$t"/*-rt.ll || { echo "the runtime's thread state has moved; look at this script" >&2; exit 1; }
-sed -i '/^@__blood_rt_tls = /s/{ i64 4294967296, /{ i64 6979321856, /' "$w/$t"/*-rt.ll
+# Bit 29 says so, and bit 31 that the environment was read.
+tls='@__blood_rt_tls = hidden thread_local(initialexec) global'
+grep -qF "$tls [512 x i8] zeroinitializer, align 16" "$w/$t"/*-rt.ll || { echo "the runtime's thread state has moved; look at this script" >&2; exit 1; }
+sed -i "s/^$tls \\[512 x i8\\] zeroinitializer/$tls { i64, [63 x i64] } { i64 2684354560, [63 x i64] zeroinitializer }/" "$w/$t"/*-rt.ll
+grep -qF "$tls { i64, [63 x i64] } { i64 2684354560" "$w/$t"/*-rt.ll || { echo "could not set the runtime's thread state" >&2; exit 1; }
 ls "$w/$t"/*.ll | xargs -P "$(nproc)" -I{} sh -c 'clang -w -c '"$flags"' -flto=full "$1" -o "$2/$(basename "$1").o"' _ {} "$o"
 for c in mem alloc start; do clang -O2 -march=x86-64-v3 -fno-pic -fno-builtin -c $c.c -o "$o/$c.o"; done
 clang -O2 -march=x86-64-v3 -flto=full -fuse-ld=lld -static -nostdlib -Wl,--gc-sections -Wl,-O2 -Wl,-s -Wl,--build-id=none -Wl,-z,norelro -Wl,-z,noseparate-code \
