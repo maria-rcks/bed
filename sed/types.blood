@@ -353,12 +353,12 @@ pub struct Program {
     /// A pattern takes any byte, which only the slow engine does outside UTF-8.
     any_byte: bool,
     /// The script needs GNU behaviour this program doesn't have.
-    needs_original: bool,
+    uncertain: bool,
     /// A repeat sits on a group that can match nothing.
     empty_groups: bool,
     /// Something uses what a group matched.
     reads_groups: bool,
-    /// Which lines are certain; the original does everything from the first that isn't.
+    /// Which lines are certain; `whole` does everything from the first that isn't.
     guard: Guard,
     fast_plan: FastPlan,
 }
@@ -409,7 +409,7 @@ priv fn empty_program(quiet: bool) -> Program {
         reads_chars: false,
         any_byte: false,
         changes_case: false,
-        needs_original: false,
+        uncertain: false,
         empty_groups: false,
         reads_groups: false,
         guard: .None,

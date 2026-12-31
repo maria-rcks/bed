@@ -9,41 +9,29 @@ You need Linux on x86-64 with a processor that has AVX2, [Blood](https://blood-l
 test/run.sh      # compares it with /usr/bin/sed, which should be GNU sed 4.9
 ```
 
-Keep the original installed. bed looks for it in `/usr/bin` and a few other usual folders, or at the absolute path in `BLOOD_SED_ORIGINAL`. With `BLOOD_TOOLS_OFF=1` every call goes to the original.
+bed never calls another `sed`. `BLOOD_SED_ORIGINAL` and `BLOOD_TOOLS_OFF`, which earlier versions read, do nothing now.
 
-## What it does itself
+## How it works
 
-Before it reads anything, bed decides whether it covers a call. If not, the process becomes the original, with the same arguments. Covered are line ranges, `s`, `y`, `p`, `d`, `q`, `n`, `N`, `D`, `G`, `H`, `h`, `g`, `x`, `a`, `i`, `c`, `=`, labels and branches, with `-n`, `-e`, `-E`, `-s`, `-z` and `-i`.
+There are two ways through bed, and both give the same answer.
 
-With `-u` on standard input, a single regular file or a named pipe, bed reads one byte at a time and flushes output before waiting for more. After `sed -u '1q'`, the next reader of the pipe starts at the second line.
+The fast one is for ordinary calls: line ranges, `s`, `y`, `p`, `d`, `q`, `n`, `N`, `D`, `G`, `H`, `h`, `g`, `x`, `a`, `i`, `c`, `=`, `F`, labels and branches, with plain patterns and readable files. Before it reads anything, bed decides whether it is certain about a call.
 
-With multiple readable regular files, `-u` counts lines and matches ranges across files. The `$` address selects the last line of the last nonempty file. The hold space used by `h`, `H`, `g`, `G` and `x` carries over to the next file. Adding `-s` clears the hold space, restarts numbering and ranges at each file and makes `$` match each file's last line. In both modes, `q` ends the whole run.
+The complete one is for the rest. It is a port of GNU sed 4.9 with the pattern matching of glibc 2.41, so it has every option, command, message and exit code: `w`, `r`, `R`, `W`, `e`, `l`, `-f`, `--posix`, `--debug`, `--sandbox`, `--follow-symlinks`, back-references, word edges, missing files and wrong scripts. It is slower than the fast way. For complicated patterns on large files it is roughly as fast as GNU sed, sometimes slower.
 
-In `sed -un '/foo/s//bar/p' a b`, the substitution reuses its own address pattern, `foo`. If the pattern depends on an earlier command or file, bed hands the script to the original before reading input.
+If each line stands alone, bed can change over in the middle of a file, at the first line that isn't plain text.
 
-`sed -n '1F' a b` prints the name of the first nonempty file. Line numbers continue across files, so `sed -n '3F;3p' a b` prints the name of the file containing the third line, then the line itself. Use `-s` to restart numbering in each file.
+With `-u`, bed reads one byte at a time and flushes output before waiting for more. After `sed -u '1q'`, the next reader of the pipe starts at the second line.
 
-`sed -sn '$F' a b` prints each nonempty file's name at its last record. `sed -sn '$!F' a b` prints the name for every record except the last in each file. Follow either command with `p` to also print every record, as in `sed -n -e '$F' -e p a`. Bed handles these scripts on one regular file or with `-s` on multiple regular files, including with `-u` or `-z`.
+An edit with `-i` writes a new file beside the old one and renames it. With `-i.bak`, the old file moves to its backup name first, replacing any previous backup. An interruption between the two moves can leave the file only at the backup path. There is no power-loss guarantee.
 
-`sed -n '/error/F;/error/p' a b` prints each matching filename and line. Bed handles `F` on regular files or standard input alone with `=`, `p`, `P`, `d`, `D`, `q` or `Q` and single line-number or nonempty regex addresses. With no file argument or a single `-`, `F` prints `-`. Patterns needing a preliminary character check and other uses of `F` go to the original.
+## Where it differs from GNU sed
 
-An edit with `-i` writes a new file beside the old one and renames it. With `-i.bak`, bed first moves the input to its backup name, replacing any previous backup. If installing the new file fails, bed checks the backup's device and inode and tries to move it back without overwriting a newly created target. It reports the result and exits 4. If recovery fails, check the backup path in the diagnostic.
+- Messages are in English, whatever the language set.
+- bed knows two kinds of locale. One whose name ends in `.UTF-8` reads UTF-8, and every other one reads bytes, as C does. In both, ranges such as `[a-z]` go by character number. GNU sed sorts some letters by the rules of the language in locales such as en_US.UTF-8, and reads bytes when the named locale isn't installed.
+- `--version` answers as Debian's GNU sed 4.9 does, because scripts look for that.
 
-The two moves are separate. An interruption between them can leave the input only at the backup path. The backup check cannot prevent another writer from changing it immediately afterwards. There is no power-loss guarantee.
-
-In a UTF-8 locale, `\w`, letter classes and case changes are certain only on ASCII text, and `.` only on well-formed text. If each line stands alone, bed does the lines before the first odd one, and the original gets the rest.
-
-These always go to the original:
-
-- `w`, `e`, `r`, `R`, `l`, `-f`, `--posix`, and escapes such as `\x41`
-- `-u` with `-i`, patterns that need a character check, or multiple inputs unless all are regular files
-- a script with a mistake in it, or one that isn't written plainly, before any file is touched, and a file that can't be read
-- `^` and `$` anywhere but at the two ends of a pattern, `\b` and its relatives, `\1` inside a pattern, and `\1` in the text when a group is repeated or there is a choice
-- `//` without a pattern of its own beside it, and files over 2 GB
-- changes of case (`\U`, `\L`, `\u`, `\l`) with `-z`
-- `.` and `[^x]` in the C locale, and ranges such as `[a-z]` in locales other than C and C.UTF-8
-- `-i` on links, on files with access lists or other extended attributes, and on machines with SELinux
-- everything on macOS
+Where GNU sed 4.9 has a mistake that changes its output, bed has it too. In the C locale, for example, `\U` and `\L` turn each byte past ASCII into byte 255.
 
 ## Tests
 

@@ -1,0 +1,659 @@
+/// Reading a script. Ported from sed 4.9's `sed/compile.c`, because where a command ends and which character
+/// an error names are nowhere else written down.
+namespace whole
+
+/// No character: the end of the script.
+priv const EOF: i32 = -1
+
+/// Something to jump to, or from.
+priv struct Label { at: u64, name: std.bytes.Bytes }
+
+/// An open `{`: its command, and where it stood.
+priv struct Block { at: u64, file: Option<std.bytes.Bytes>, line: u64, expression: u64 }
+
+pub struct Reader {
+    src: std.bytes.Bytes
+    pos: u64 = 0
+    /// Whether the script is a file, and one whose place can be asked for.
+    is_file: bool = false
+    seekable: bool = true
+    first_script: bool = true
+    labels: Vec<Label>
+    jumps: Vec<Label>
+    blocks: Vec<Block>
+    /// Text of an `a`, `i` or `c` that the next `-e` goes on with, and the command it belongs to.
+    pending: Option<std.bytes.Bytes> = .None
+    owner: u64 = 0
+}
+
+pub fn Reader.new() -> Reader { Reader { src: std.bytes.Bytes.new(), labels: [], jumps: [], blocks: [] } }
+
+priv fn blank(c: i32) -> bool { c == ' ' || c == '\t' }
+priv fn digit(c: i32) -> bool { c >= '0' && c <= '9' }
+priv fn space(c: i32) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// `inchar`.
+priv fn take(mut r: Reader, mut p: Program) -> i32 {
+    if r.pos >= r.src.len() { return EOF }
+    let c: u8 = r.src.byte(r.pos)
+    r.pos += 1
+    if c == '\n' { p.place.line += 1 }
+    c.to_i32()
+}
+
+/// `savchar`.
+priv fn put_back(mut r: Reader, mut p: Program, c: i32) {
+    if c == EOF { return }
+    if c == '\n' && p.place.line > 0 { p.place.line -= 1 }
+    r.pos -= 1
+}
+
+priv fn take_nonblank(mut r: Reader, mut p: Program) -> i32 {
+    loop {
+        let c: i32 = take(mut r, mut p)
+        if !blank(c) { return c }
+    }
+}
+
+/// `bad_prog`, at the place reached.
+priv fn bad(f: Files, r: Reader, mut p: Program, why: str) needs { host.HostSys } fails { Stop } {
+    p.place.at = r.pos
+    refuse(f, p.place, why)?
+}
+
+priv fn end_of_command(f: Files, mut r: Reader, mut p: Program) needs { host.HostSys } fails { Stop } {
+    let c: i32 = take_nonblank(mut r, mut p)
+    if c == '}' || c == '#' { put_back(mut r, mut p, c) }
+    else if c != EOF && c != '\n' && c != ';' { bad(f, r, mut p, "extra characters after command")? }
+}
+
+@overflow(wrap)
+priv fn integer(mut r: Reader, mut p: Program, first: i32) -> u64 {
+    let n: u64 = 0
+    let c: i32 = first
+    while digit(c) {
+        n = n * 10 + (c - 48).to_u64()
+        c = take(mut r, mut p)
+    }
+    put_back(mut r, mut p, c)
+    n
+}
+
+/// `read_filename`: up to the end of the line.
+priv fn file_name(f: Files, o: Options, mut r: Reader, mut p: Program) -> std.bytes.Bytes needs { host.HostSys } fails { Stop } {
+    if o.sandbox { bad(f, r, mut p, "e/r/w commands disabled in sandbox mode")? }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let c: i32 = take_nonblank(mut r, mut p)
+    while c != EOF && c != '\n' {
+        b.push_byte(c.to_u8())
+        c = take(mut r, mut p)
+    }
+    b.truncate(std.bytes.find_byte(b.view_of(), 0u64, b.len(), 0u8))
+    if b.len() == 0 { bad(f, r, mut p, "missing filename in r/R/w/W commands")? }
+    b
+}
+
+/// `get_openfile`: the place of the named file among those written or read.
+priv fn target(mut f: Files, o: Options, mut r: Reader, mut p: Program, writing: bool) -> i64 needs { host.HostSys } fails { Stop } {
+    let name: std.bytes.Bytes = file_name(f, o, mut r, mut p)?
+    let special: bool = o.posix is .Extended && (std.bytes.eq(name, b"/dev/stdin") || std.bytes.eq(name, b"/dev/stdout") || std.bytes.eq(name, b"/dev/stderr"))
+    let list: [Target] = if writing { p.writes.view_of() } else { p.reads.view_of() }
+    for i in 0u64..list.len { if list[i].special == special && std.bytes.eq(list[i].name, name) { return i.to_i64() } }
+    let file: i64 = -1
+    if special {
+        let input: bool = std.bytes.eq(name, b"/dev/stdin")
+        if writing {
+            if std.bytes.eq(name, b"/dev/stdout") { file = 0 } else {
+                // Standard error waits for nothing, and nothing can be written to standard input.
+                let live: Out = Out { fd: if input { 0i32 } else { 2i32 }, name: text(if input { "stdin" } else { "stderr" }), buf: std.bytes.Bytes.new(), live: true, open: !input }
+                f.outs.push(move live)
+                file = f.outs.len().to_i64() - 1
+            }
+        } else if input { file = 0 }
+        else {
+            f.ins.push(In { fd: if std.bytes.eq(name, b"/dev/stdout") { 1i32 } else { 2i32 }, name: text(name.view_range(5u64, name.len())), buf: std.bytes.Bytes.new() })
+            file = f.ins.len().to_i64() - 1
+        }
+    } else if writing { file = f.create(name)?.to_i64() }
+    else { if f.open(name) is .Ok(i) { file = i.to_i64() } }
+    let t: Target = Target { name: move name, file, special }
+    if writing { p.writes.push(move t); p.writes.len().to_i64() - 1 } else { p.reads.push(move t); p.reads.len().to_i64() - 1 }
+}
+
+/// `is_mb_char`: whether the byte is part of a longer character. So is a NUL.
+priv fn in_char(o: Options, c: i32, mut st: gnuregex.MbState) -> bool {
+    if !o.utf8 { return false }
+    let one: [u8; 1] = [c.to_u8()]
+    let pending: bool = st.have != 0
+    let wc: u32 = 0
+    let n: i64 = gnuregex.next_char(one, 0u64, 1u64, mut st, mut wc)
+    if n == -1 { st = gnuregex.MbState {}; return false }
+    n == -2 || n == 0 || pending
+}
+
+/// `snarf_char_class`: copies a bracket, in which the delimiter is a character. Answers what ended it.
+priv fn bracket(o: Options, mut r: Reader, mut p: Program, mut b: std.bytes.Bytes, mut st: gnuregex.MbState) -> i32 {
+    let c: i32 = take(mut r, mut p)
+    if c == '^' { b.push_byte('^'); c = take(mut r, mut p) }
+    if c == ']' { b.push_byte(']'); c = take(mut r, mut p) }
+    // 0 outside of `[:x:]` and its like, 1 after its `[`, 2 in it, 3 after its second sign.
+    let state: u8 = 0
+    let sign: i32 = 0
+    loop {
+        let long: bool = in_char(o, c, mut st)
+        if c == EOF || c == '\n' { return c }
+        let keep: bool = false
+        if c == '.' || c == ':' || c == '=' {
+            if long { keep = true }
+            else if state == 1 { sign = c; state = 2; keep = true }
+            else if state == 2 && c == sign { state = 3; keep = true }
+        } else if c == '[' {
+            if !long && state == 0 { state = 1 }
+            keep = true
+        } else if c == ']' {
+            if long { keep = true }
+            else if state <= 1 { return c }
+            else if state == 3 { state = 0 }
+        }
+        if !keep { state &= 2u8 }
+        b.push_byte(c.to_u8())
+        c = take(mut r, mut p)
+    }
+}
+
+/// `match_slash`: the text up to the delimiter, or `.None` when the line or the script ends first.
+priv fn delimited(f: Files, o: Options, mut r: Reader, mut p: Program, slash: i32, regex: bool) -> Option<std.bytes.Bytes> needs { host.HostSys } fails { Stop } {
+    let st: gnuregex.MbState = gnuregex.MbState {}
+    if in_char(o, slash, mut st) { bad(f, r, mut p, "delimiter character is not a single-byte character")? }
+    st = gnuregex.MbState {}
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let c: i32 = 0
+    loop {
+        c = take(mut r, mut p)
+        if c == EOF || c == '\n' { break }
+        if !in_char(o, c, mut st) {
+            if c == slash { return .Some(move b) }
+            if c == '\\' {
+                c = take(mut r, mut p)
+                if c == EOF { break }
+                if c != '\n' && (c != slash || (!regex && c == '&')) { b.push_byte('\\') }
+            } else if c == '[' && regex {
+                b.push_byte('[')
+                c = bracket(o, mut r, mut p, mut b, mut st)
+                if c != ']' { break }
+            }
+        }
+        b.push_byte(c.to_u8())
+    }
+    if c == '\n' { put_back(mut r, mut p, c) }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum TextKind { Plain, Replacement, Regex }
+
+priv fn hex_value(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { (c - '0').to_i32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_i32() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_i32() + 10 } else { -1i32 }
+}
+
+/// `normalize_text`: turns `\t`, `\x41`, `\cA` and the like into their bytes.
+priv fn normalize(f: Files, o: Options, r: Reader, mut p: Program, s: [u8], kind: TextKind) -> std.bytes.Bytes needs { host.HostSys } fails { Stop } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    let st: gnuregex.MbState = gnuregex.MbState {}
+    // Outside of GNU's own mode, nothing changes in brackets: 0 outside, 1 inside, else the sign of `[:x:]`.
+    let inside: u8 = 0
+    let i: u64 = 0
+    while i < s.len {
+        let n: i64 = 1
+        if o.utf8 {
+            let wc: u32 = 0
+            n = gnuregex.next_char(s, i, s.len - i, mut st, mut wc)
+        }
+        if n != 1 {
+            let size: u64 = if n <= 0 { 1u64 } else { n.to_u64() }
+            out.push_bytes(s[i..i + size])
+            i += size
+            continue
+        }
+        if s[i] == '\\' && i + 1 < s.len && inside == 0 {
+            i += 1
+            let c: u8 = s[i]
+            let plain: u8 = match c { 'a' => 7u8, 'f' => 12u8, '\n' => 10u8, 'n' => 10u8, 'r' => 13u8, 't' => 9u8, 'v' => 11u8, _ => 0u8 }
+            if plain != 0 {
+                out.push_byte(plain)
+                i += 1
+                continue
+            }
+            if c == 'd' || c == 'x' || c == 'o' {
+                let base: i32 = if c == 'd' { 10i32 } else if c == 'x' { 16i32 } else { 8i32 }
+                let v: i32 = 0
+                let most: i32 = 1
+                let k: u64 = i + 1
+                while k < s.len && most <= 255 {
+                    let d: i32 = hex_value(s[k])
+                    if d < 0 || d >= base { break }
+                    v = v * base + d
+                    k += 1
+                    most *= base
+                }
+                let byte: u8 = if k == i + 1 { c } else { (v & 255i32).to_u8() }
+                if kind is .Replacement && (byte == '&' || byte == '\\') { out.push_byte('\\') }
+                out.push_byte(byte)
+                i = k
+                continue
+            }
+            if c == 'c' {
+                i += 1
+                if i < s.len {
+                    out.push_byte((if s[i] >= 'a' && s[i] <= 'z' { s[i] - 32u8 } else { s[i] }) ^ 0x40u8)
+                    if s[i] == '\\' {
+                        i += 1
+                        if i >= s.len || s[i] != '\\' { bad(f, r, mut p, "recursive escaping after \\c not allowed")? }
+                    }
+                    i += 1
+                    continue
+                }
+                if !(kind is .Plain) { out.push_byte('\\') }
+                continue
+            }
+            if !(kind is .Plain) { out.push_byte('\\') }
+        } else if kind is .Regex && !(o.posix is .Extended) {
+            let c: u8 = s[i]
+            if c == '[' { if inside == 0 { inside = 1 } }
+            else if c == ':' || c == '.' || c == '=' { if inside == 1 && i > 0 && s[i - 1] == '[' { inside = c } }
+            else if c == ']' {
+                if inside == 1 { inside = 0 }
+                else if inside > 1 && i > 1 && s[i - 2] != inside && s[i - 1] == inside { inside = 1 }
+            }
+        }
+        out.push_byte(s[i])
+        i += 1
+    }
+    out
+}
+
+/// `setup_replacement`.
+priv fn replacement(f: Files, o: Options, r: Reader, mut p: Program, written: [u8], mut sub: Subst) needs { host.HostSys } fails { Stop } {
+    let s: std.bytes.Bytes = normalize(f, o, r, mut p, written, .Replacement)?
+    let kind: u8 = ASIS
+    let saved: u8 = ASIS
+    let base: u64 = 0
+    let i: u64 = 0
+    let len: u64 = s.len()
+    while i < len {
+        let c: u8 = s.byte(i)
+        if c == '\\' {
+            let part: Part = Part { prefix: text(s.view_range(base, i)), kind }
+            kind = saved
+            i += 1
+            if i == len { part.prefix.push_byte('\\') } else {
+                let e: u8 = s.byte(i)
+                let is_digit: bool = e >= '0' && e <= '9'
+                if is_digit {
+                    part.group = (e - '0').to_i64()
+                    if sub.max_group < part.group { sub.max_group = part.group }
+                } else if o.posix is .Basic { part.prefix.push_byte(e) }
+                else if e == 'L' { kind = LOWERCASE; saved = LOWERCASE }
+                else if e == 'U' { kind = UPPERCASE; saved = UPPERCASE }
+                else if e == 'E' { kind = ASIS; saved = ASIS }
+                else if e == 'l' { saved = kind; kind |= LOWERCASE_FIRST }
+                else if e == 'u' { saved = kind; kind |= UPPERCASE_FIRST }
+                else { part.prefix.push_byte(e) }
+            }
+            sub.parts.push(move part)
+            base = i + 1
+        } else if c == '&' {
+            sub.parts.push(Part { prefix: text(s.view_range(base, i)), kind, group: 0 })
+            kind = saved
+            base = i + 1
+        }
+        i += 1
+    }
+    if base < len { sub.parts.push(Part { prefix: text(s.view_range(base, len)), kind }) }
+}
+
+/// `mark_subst_opts`: answers whether case and lines count.
+priv fn subst_flags(mut f: Files, o: Options, mut r: Reader, mut p: Program, mut sub: Subst) -> (bool, bool) needs { host.HostSys } fails { Stop } {
+    let icase: bool = false
+    let multiline: bool = false
+    let basic: bool = o.posix is .Basic
+    loop {
+        let c: i32 = take_nonblank(mut r, mut p)
+        if (c == 'i' || c == 'I') && !basic { icase = true }
+        else if (c == 'm' || c == 'M') && !basic { multiline = true }
+        else if c == 'e' && !basic { sub.eval = true }
+        else if c == 'p' {
+            if sub.print != 0 { bad(f, r, mut p, "multiple `p' options to `s' command")? }
+            sub.print = if sub.eval { 2u8 } else { 1u8 }
+        } else if c == 'g' {
+            if sub.global { bad(f, r, mut p, "multiple `g' options to `s' command")? }
+            sub.global = true
+        } else if c == 'w' {
+            sub.out = target(mut f, o, mut r, mut p, true)?
+            break
+        } else if digit(c) {
+            if sub.number != 0 { bad(f, r, mut p, "multiple number options to `s' command")? }
+            sub.number = integer(mut r, mut p, c)
+            if sub.number == 0 { bad(f, r, mut p, "number option to `s' command may not be zero")? }
+        } else if c == '}' || c == '#' {
+            put_back(mut r, mut p, c)
+            break
+        } else if c == EOF || c == '\n' || c == ';' { break }
+        else if c == '\r' && take(mut r, mut p) == '\n' { break }
+        else { bad(f, r, mut p, "unknown option to `s'")? }
+    }
+    (icase, multiline)
+}
+
+/// `compile_regex`: the pattern's place in the list, or -1 for an empty one.
+priv fn add_regex(f: Files, o: Options, r: Reader, mut p: Program, written: [u8], icase: bool, multiline: bool, groups: i64) -> i64 needs { host.HostSys } fails { Stop } {
+    if written.len == 0 {
+        if icase || multiline { bad(f, r, mut p, "cannot specify modifiers on empty regexp")? }
+        return -1
+    }
+    let pat: std.bytes.Bytes = normalize(f, o, r, mut p, written, .Regex)?
+    p.place.at = r.pos
+    let made: Regex = Regex.compile(f, o, p.place, move pat, icase, multiline, groups)?
+    p.regexes.push(move made)
+    p.regexes.len().to_i64() - 1
+}
+
+/// `read_label`.
+priv fn label(mut r: Reader, mut p: Program) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let c: i32 = take_nonblank(mut r, mut p)
+    while c != EOF && c != '\n' && !blank(c) && c != ';' && c != '}' && c != '#' {
+        b.push_byte(c.to_u8())
+        c = take(mut r, mut p)
+    }
+    put_back(mut r, mut p, c)
+    b
+}
+
+/// `read_text`: the text of command `owner`. It goes on in the next script when this one ends in a backslash.
+priv fn read_text(f: Files, o: Options, mut r: Reader, mut p: Program, first: i32) needs { host.HostSys } fails { Stop } {
+    if first == EOF { return }
+    let b: std.bytes.Bytes = match std.mem.replace(mut r.pending, Option<std.bytes.Bytes>.None) { .Some(old) => old, .None => std.bytes.Bytes.new() }
+    if first != '\n' { b.push_byte(first.to_u8()) }
+    let c: i32 = take(mut r, mut p)
+    while c != EOF && c != '\n' {
+        if c == '\\' {
+            c = take(mut r, mut p)
+            if c != EOF { b.push_byte('\\') }
+        }
+        if c == EOF {
+            b.push_byte('\n')
+            r.pending = .Some(move b)
+            return
+        }
+        b.push_byte(c.to_u8())
+        c = take(mut r, mut p)
+    }
+    b.push_byte('\n')
+    let done: std.bytes.Bytes = normalize(f, o, r, mut p, b, .Plain)?
+    p.commands[r.owner].text = .Some(move done)
+}
+
+/// `compile_address`. `.None` when `first` doesn't begin one.
+priv fn address(f: Files, o: Options, mut r: Reader, mut p: Program, first: i32) -> Option<Addr> needs { host.HostSys } fails { Stop } {
+    let a: Addr = Addr { n: 0xffffffffffffffff }
+    let c: i32 = first
+    let basic: bool = o.posix is .Basic
+    if c == '/' || c == '\\' {
+        a.kind = .Regex
+        if c == '\\' { c = take(mut r, mut p) }
+        let found: Option<std.bytes.Bytes> = delimited(f, o, mut r, mut p, c, true)?
+        if found is .None { bad(f, r, mut p, "unterminated address regex")? }
+        let written: std.bytes.Bytes = found ?? std.bytes.Bytes.new()
+        let icase: bool = false
+        let multiline: bool = false
+        loop {
+            c = take_nonblank(mut r, mut p)
+            if c == 'I' && !basic { icase = true } else if c == 'M' && !basic { multiline = true } else { break }
+        }
+        put_back(mut r, mut p, c)
+        a.regex = add_regex(f, o, r, mut p, written, icase, multiline, 0)?
+    } else if digit(c) {
+        a.n = integer(mut r, mut p, c)
+        a.kind = .Num
+        c = take_nonblank(mut r, mut p)
+        if c != '~' || basic { put_back(mut r, mut p, c) } else {
+            let first_digit: i32 = take_nonblank(mut r, mut p)
+            let step: u64 = integer(mut r, mut p, first_digit)
+            if step > 0 {
+                a.step = step
+                a.kind = .Mod
+            }
+        }
+    } else if (c == '+' || c == '~') && !basic {
+        let first_digit: i32 = take_nonblank(mut r, mut p)
+        a.step = integer(mut r, mut p, first_digit)
+        if a.step > 0 { a.kind = if c == '+' { .Step } else { .StepMod } }
+    } else if c == '$' { a.kind = .Last }
+    else { return .None }
+    .Some(a)
+}
+
+/// `strverscmp`, as far as `v` needs it: whether `a` is a newer version than `b`.
+priv fn newer(a: [u8], b: [u8]) -> bool {
+    let i: u64 = 0
+    while i < a.len && i < b.len && a[i] == b[i] { i += 1 }
+    if i >= a.len { return false }
+    let is_digit: bool = a[i] >= '0' && a[i] <= '9'
+    let other: bool = i < b.len && b[i] >= '0' && b[i] <= '9'
+    // The digits both share belong to the number.
+    let from: u64 = i
+    while from > 0 && a[from - 1] >= '0' && a[from - 1] <= '9' { from -= 1 }
+    let fraction: bool = from < a.len && a[from] == '0' && (from < i || is_digit || other)
+    if (is_digit || from < i) && (other || from < i) && !fraction {
+        let x: u64 = i
+        while x < a.len && a[x] >= '0' && a[x] <= '9' { x += 1 }
+        let y: u64 = i
+        while y < b.len && b[y] >= '0' && b[y] <= '9' { y += 1 }
+        if x != y { return x > y }
+    }
+    i >= b.len || a[i] > b[i]
+}
+
+/// `compile_program`: reads the commands of `r.src`.
+pub fn read_script(mut f: Files, mut o: Options, mut r: Reader, mut p: Program) needs { host.HostSys } fails { Stop } {
+    if r.pending is .Some(_) { read_text(f, o, mut r, mut p, 10)? }
+    loop {
+        let c: i32 = take(mut r, mut p)
+        while c == ';' || space(c) { c = take(mut r, mut p) }
+        if c == EOF { break }
+        let cmd: Command = Command { cmd: 0, name: std.bytes.Bytes.new(), pairs: [] }
+        cmd.a1 = address(f, o, mut r, mut p, c)?
+        let basic: bool = o.posix is .Basic
+        if cmd.a1 is .Some(a1) {
+            if a1.kind is .Step | .StepMod { bad(f, r, mut p, "invalid usage of +N or ~N as first address")? }
+            c = take_nonblank(mut r, mut p)
+            if c == ',' {
+                c = take_nonblank(mut r, mut p)
+                cmd.a2 = address(f, o, mut r, mut p, c)?
+                if cmd.a2 is .None { bad(f, r, mut p, "unexpected `,'")? }
+                c = take_nonblank(mut r, mut p)
+            }
+            let to_regex: bool = if cmd.a2 is .Some(a2) { a2.kind is .Regex } else { c == 'r' }
+            if a1.kind is .Num && a1.n == 0 && (!to_regex || basic) { bad(f, r, mut p, "invalid usage of line address 0")? }
+        }
+        if c == '!' {
+            cmd.bang = true
+            c = take_nonblank(mut r, mut p)
+            if c == '!' { bad(f, r, mut p, "multiple `!'s")? }
+        }
+        if c == EOF { bad(f, r, mut p, "missing command")? }
+        if basic {
+            if c == 'e' || c == 'F' || c == 'v' || c == 'z' || c == 'L' || c == 'Q' || c == 'T' || c == 'R' || c == 'W' { unknown(f, r, mut p, c)? }
+            if (c == 'a' || c == 'i' || c == 'l' || c == '=' || c == 'r') && cmd.a2 is .Some(_) { bad(f, r, mut p, "command only uses one address")? }
+        }
+        cmd.cmd = c.to_u8()
+        let at: u64 = p.commands.len()
+        match cmd.cmd {
+            '#' => {
+                if cmd.a1 is .Some(_) { bad(f, r, mut p, "comments don't accept any addresses")? }
+                c = take(mut r, mut p)
+                if c == 'n' && r.first_script && p.place.line < 2 && r.pos == 2 && r.seekable { o.quiet = true }
+                while c != EOF && c != '\n' { c = take(mut r, mut p) }
+                continue
+            },
+            'v' => {
+                let version: std.bytes.Bytes = label(mut r, mut p)
+                if version.len() > 0 && newer(version, b"4.9") { bad(f, r, mut p, "expected newer version of sed")? }
+                o.posix = .Extended
+                continue
+            },
+            '{' => {
+                r.blocks.push(Block { at, file: p.place.file.clone(), line: p.place.line, expression: p.place.expression })
+                cmd.bang = !cmd.bang
+            },
+            '}' => {
+                if r.blocks.len() == 0 { bad(f, r, mut p, "unexpected `}'")? }
+                if cmd.a1 is .Some(_) { bad(f, r, mut p, "`}' doesn't want any addresses")? }
+                end_of_command(f, mut r, mut p)?
+                if r.blocks.try_pop() is .Some(b) { p.commands[b.at].jump = at }
+            },
+            'a' | 'i' | 'c' | 'e' => {
+                if cmd.cmd == 'e' && o.sandbox { bad(f, r, mut p, "e/r/w commands disabled in sandbox mode")? }
+                c = take_nonblank(mut r, mut p)
+                if cmd.cmd == 'e' && (c == EOF || c == '\n') { cmd.text = .None } else {
+                    if c == EOF { bad(f, r, mut p, "expected \\ after `a', `c' or `i'")? }
+                    if c == '\\' { c = take(mut r, mut p) } else {
+                        if basic { bad(f, r, mut p, "expected \\ after `a', `c' or `i'")? }
+                        put_back(mut r, mut p, c)
+                        c = 10
+                    }
+                    r.owner = at
+                    r.pending = .Some(std.bytes.Bytes.new())
+                    p.commands.push(move cmd)
+                    read_text(f, o, mut r, mut p, c)?
+                    continue
+                }
+            },
+            ':' => {
+                if cmd.a1 is .Some(_) { bad(f, r, mut p, ": doesn't want any addresses")? }
+                let name: std.bytes.Bytes = label(mut r, mut p)
+                if name.len() == 0 { bad(f, r, mut p, "\":\" lacks a label")? }
+                cmd.name = text(name)
+                r.labels.push(Label { at, name: move name })
+            },
+            'T' | 'b' | 't' => {
+                let name: std.bytes.Bytes = label(mut r, mut p)
+                r.jumps.push(Label { at, name: move name })
+            },
+            'Q' | 'q' | 'L' | 'l' => {
+                if (c == 'q' || c == 'Q') && cmd.a2 is .Some(_) { bad(f, r, mut p, "command only uses one address")? }
+                c = take_nonblank(mut r, mut p)
+                if digit(c) && !basic { cmd.number = integer(mut r, mut p, c).to_i32() } else { put_back(mut r, mut p, c) }
+                end_of_command(f, mut r, mut p)?
+            },
+            '=' | 'd' | 'D' | 'F' | 'g' | 'G' | 'h' | 'H' | 'n' | 'N' | 'p' | 'P' | 'z' | 'x' => end_of_command(f, mut r, mut p)?,
+            'r' => {
+                cmd.name = file_name(f, o, mut r, mut p)?
+                if cmd.a2 is .None {
+                    if cmd.a1 is .Some(a) {
+                        if a.kind is .Num && a.n == 0 {
+                            cmd.a1 = .Some(Addr { kind: .Num, n: 1 })
+                            cmd.append = false
+                        }
+                    }
+                }
+            },
+            'R' => cmd.which = target(mut f, o, mut r, mut p, false)?,
+            'W' | 'w' => cmd.which = target(mut f, o, mut r, mut p, true)?,
+            's' => {
+                let slash: i32 = take(mut r, mut p)
+                let pat: Option<std.bytes.Bytes> = delimited(f, o, mut r, mut p, slash, true)?
+                if pat is .None { bad(f, r, mut p, "unterminated `s' command")? }
+                let new: Option<std.bytes.Bytes> = delimited(f, o, mut r, mut p, slash, false)?
+                if new is .None { bad(f, r, mut p, "unterminated `s' command")? }
+                let sub: Subst = Subst { parts: [] }
+                replacement(f, o, r, mut p, new ?? std.bytes.Bytes.new(), mut sub)?
+                let (icase, multiline): (bool, bool) = subst_flags(mut f, o, mut r, mut p, mut sub)?
+                sub.regex = add_regex(f, o, r, mut p, pat ?? std.bytes.Bytes.new(), icase, multiline, sub.max_group + 1)?
+                if sub.eval && o.sandbox { bad(f, r, mut p, "e/r/w commands disabled in sandbox mode")? }
+                p.substs.push(move sub)
+                cmd.which = p.substs.len().to_i64() - 1
+            },
+            'y' => {
+                let slash: i32 = take(mut r, mut p)
+                let from: Option<std.bytes.Bytes> = delimited(f, o, mut r, mut p, slash, false)?
+                if from is .None { bad(f, r, mut p, "unterminated `y' command")? }
+                let a: std.bytes.Bytes = normalize(f, o, r, mut p, from ?? std.bytes.Bytes.new(), .Plain)?
+                let to: Option<std.bytes.Bytes> = delimited(f, o, mut r, mut p, slash, false)?
+                if to is .None { bad(f, r, mut p, "unterminated `y' command")? }
+                let b: std.bytes.Bytes = normalize(f, o, r, mut p, to ?? std.bytes.Bytes.new(), .Plain)?
+                let x: Vec<std.bytes.Bytes> = characters(o, a)
+                let z: Vec<std.bytes.Bytes> = characters(o, b)
+                if x.len() != z.len() { bad(f, r, mut p, "strings for `y' command are different lengths")? }
+                for i in 0u64..x.len() {
+                    cmd.pairs.push(x[i].clone())
+                    cmd.pairs.push(z[i].clone())
+                }
+                end_of_command(f, mut r, mut p)?
+            },
+            _ => unknown(f, r, mut p, c)?,
+        }
+        p.commands.push(move cmd)
+    }
+    if o.posix is .Basic && r.pending is .Some(_) { bad(f, r, mut p, "incomplete command")? }
+    r.first_script = false
+}
+
+priv fn unknown(f: Files, r: Reader, mut p: Program, c: i32) needs { host.HostSys } fails { Stop } {
+    let b: std.bytes.Bytes = text("unknown command: `")
+    b.push_byte(c.to_u8())
+    b.push_byte(39u8)
+    p.place.at = r.pos
+    refuse(f, p.place, b)?
+}
+
+/// The characters of `s`. Bytes that are none stand for themselves.
+priv fn characters(o: Options, s: [u8]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    let st: gnuregex.MbState = gnuregex.MbState {}
+    let i: u64 = 0
+    while i < s.len {
+        let n: i64 = 1
+        if o.utf8 {
+            let wc: u32 = 0
+            n = gnuregex.next_char(s, i, s.len - i, mut st, mut wc)
+            if n <= 0 { n = 1 }
+        }
+        out.push(text(s[i..i + n.to_u64()]))
+        i += n.to_u64()
+    }
+    out
+}
+
+/// `check_final_program`: finds where each jump goes.
+pub fn finish_script(f: Files, mut r: Reader, mut p: Program) needs { host.HostSys } fails { Stop } {
+    if r.blocks.len() > 0 {
+        let b: Block = r.blocks[r.blocks.len() - 1]
+        refuse(f, Place { file: b.file.clone(), line: b.line, expression: b.expression }, "unmatched `{'")?
+    }
+    if std.mem.replace(mut r.pending, Option<std.bytes.Bytes>.None) is .Some(b) { if b.len() > 0 { p.commands[r.owner].text = .Some(text(b)) } }
+    // The last of each comes first, as in GNU's lists.
+    let i: u64 = r.jumps.len()
+    while i > 0 {
+        i -= 1
+        let at: u64 = r.jumps[i].at
+        let k: u64 = r.labels.len()
+        let found: bool = false
+        while k > 0 && !found {
+            k -= 1
+            if std.bytes.eq(r.labels[k].name, r.jumps[i].name) {
+                p.commands[at].jump = r.labels[k].at
+                found = true
+            }
+        }
+        if found { continue }
+        if r.jumps[i].name.len() > 0 {
+            let why: std.bytes.Bytes = text("can't find label for jump to `")
+            why.push_bytes(r.jumps[i].name)
+            why.push_byte(39u8)
+            f.panic(why)?
+        }
+        p.commands[at].jump = p.commands.len()
+    }
+}

@@ -1,0 +1,90 @@
+/// A pattern with what GNU sed does around glibc's search. Ported from sed 4.9's `sed/regexp.c`.
+namespace whole
+
+pub struct Regex {
+    pat: std.bytes.Bytes
+    icase: bool
+    multiline: bool
+    no_sub: bool = false
+    pattern: gnuregex.Pattern
+    check: gnuregex.Check
+}
+
+/// `compile_regex_1`. `groups` is how many a replacement asks for, plus one, or 0 for an address.
+pub fn Regex.compile(f: Files, o: Options, place: Place, move pat: std.bytes.Bytes, icase: bool, multiline: bool, groups: i64) -> Regex needs { host.HostSys } fails { Stop } {
+    let x: gnuregex.Syntax = gnuregex.Syntax {
+        extended: o.extended, icase, multiline, no_sub: groups == 0, lone_paren: !(o.posix is .Extended),
+        no_gnu_ops: o.posix is .Basic, limited_ops: o.posix is .Basic && !o.extended, utf8: o.utf8,
+    }
+    let made: Result<gnuregex.Pattern, str> = try { .Ok(gnuregex.Pattern.compile(pat, x, o.end == '\n' && multiline)?) } catch { gnuregex.BadPattern { why } => .Err(why) }
+    match move made {
+        .Err(why) => {
+            refuse(f, place, why)?
+            fail Stop { code: EXIT_BAD_USAGE }
+        },
+        .Ok(pattern) => {
+            if groups > 0 && pattern.groups().to_i64() < groups - 1 && o.posix is .Extended { refuse(f, place, "invalid reference \\${groups - 1} on `s' command's RHS")? }
+            let checked: Result<gnuregex.Check, str> = try { .Ok(gnuregex.Check.compile(pat, x, o.end, !o.strict_env)?) } catch { gnuregex.BadPattern { why } => .Err(why) }
+            match move checked {
+                .Err(why) => {
+                    f.panic(why)?
+                    fail Stop { code: EXIT_PANIC }
+                },
+                .Ok(check) => Regex { pat: move pat, icase, multiline, no_sub: groups == 0, pattern: move pattern, check: move check },
+            }
+        },
+    }
+}
+
+/// `match_regex`: looks for the pattern at `which`, or the last one, from `start` on. `groups` is 0 when only a
+/// yes or no is asked for. Otherwise `regs` gets the bounds of each group.
+pub fn find(f: Files, o: Options, mut p: Program, mut last: i64, which: i64, buf: [u8], start: u64, groups: i64, mut regs: Vec<i64>) -> bool needs { host.HostSys } fails { Stop } {
+    if which >= 0 { last = which } else if last < 0 { refuse(f, p.place, "no previous regular expression")? }
+    let r: u64 = last.to_u64()
+    if buf.len >= 2147483647 { f.panic("regex input buffer length larger than INT_MAX")? }
+    if p.regexes[r].no_sub && groups > 0 {
+        let pat: std.bytes.Bytes = text(p.regexes[r].pat)
+        let again: Regex = Regex.compile(f, o, p.place, move pat, p.regexes[r].icase, p.regexes[r].multiline, groups)?
+        p.regexes[r] = move again
+    }
+    let multiline: bool = p.regexes[r].multiline
+    // `^` and `$` alone.
+    if p.regexes[r].pat.len() == 1 && (p.regexes[r].pat.byte(0u64) == '^' || p.regexes[r].pat.byte(0u64) == '$') {
+        let at: u64 = 0
+        if p.regexes[r].pat.byte(0u64) == '$' { at = if multiline { std.bytes.find_byte(buf, start, buf.len, o.end) } else { buf.len } }
+        else if start > 0 {
+            if !multiline { return false }
+            if buf[start - 1] == o.end { at = start } else {
+                at = std.bytes.find_byte(buf, start, buf.len, o.end)
+                if at >= buf.len { return false }
+                at += 1
+            }
+        }
+        for i in 0u64..regs.len() { regs[i] = -1 }
+        while regs.len() < 2 { regs.push(-1) }
+        regs[0] = at.to_i64()
+        regs[1] = at.to_i64()
+        return true
+    }
+    if start == 0 {
+        let exact: bool = p.regexes[r].check.exact
+        if p.regexes[r].check.known && !p.regexes[r].check.filter.finds(buf) { return false }
+        if exact && groups == 0 && multiline { return true }
+    }
+    let want: bool = groups > 0
+    if !(multiline && o.end != '\n') { return p.regexes[r].pattern.search(buf, start, want, mut regs) }
+    // glibc only knows new lines, so with others each line is searched by itself.
+    let from: u64 = start
+    while from > 0 && buf[from - 1] != o.end { from -= 1 }
+    let at: u64 = start
+    loop {
+        let to: u64 = std.bytes.find_byte(buf, from, buf.len, o.end)
+        if p.regexes[r].pattern.search(buf[from..to], at - from, want, mut regs) {
+            for i in 0u64..regs.len() { if regs[i] >= 0 { regs[i] += from.to_i64() } }
+            return true
+        }
+        if to >= buf.len { return false }
+        from = to + 1
+        at = from
+    }
+}

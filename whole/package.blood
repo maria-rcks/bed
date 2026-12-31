@@ -1,0 +1,9 @@
+/// All of GNU sed 4.9: every option, command and message. `sed/` runs the calls it is certain about faster.
+Package {
+    name: "whole"
+    src: "."
+    deps: [
+        Dep { name: "host", allow_ffi: true }
+        Dep { name: "gnuregex" }
+    ]
+}

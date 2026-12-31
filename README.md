@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="bed" height="56">
 </picture>
 
-`sed` for Linux, written in [Blood](https://blood-lang.org) and built on Anomaly's [`bsed`](https://github.com/anomalyco/blood): the same output, exit codes and files as GNU sed 4.9, in less time. Calls that it isn't sure about go to the original.
+`sed` for Linux, written in [Blood](https://blood-lang.org) and built on Anomaly's [`bsed`](https://github.com/anomalyco/blood): the same output, messages, exit codes and files as GNU sed 4.9, in less time. It does everything itself and needs no other `sed` on the machine.
 
 ## How much faster
 
@@ -20,7 +20,7 @@ Fastest in 38 of 63 tests, tied in 15, behind in 10. Behind are the start and on
 ./build        # needs Blood 0.0.22, clang 16 or newer, lld and musl-tools; makes out/sed
 ```
 
-Put it in a folder that comes first on `PATH`, and leave the original in `/usr/bin`. It runs on x86-64 with AVX2.
+Put it in a folder that comes first on `PATH`, or in place of `/usr/bin/sed`. It runs on x86-64 with AVX2.
 
 [In detail](docs/guide.md)
 

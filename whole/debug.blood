@@ -1,0 +1,163 @@
+/// `--debug`. Ported from sed 4.9's `sed/debug.c`.
+namespace whole
+
+priv fn put(mut f: Files, s: [u8]) needs { host.HostSys } fails { Stop } { f.write(0, s)? }
+
+priv fn debug_line(mut r: Run, s: str) needs { host.HostSys } fails { Stop } {
+    put(mut r.files, s)?
+    put(mut r.files, "\n")?
+}
+
+/// `debug_print_char`. A byte past ASCII comes out as the negative number C makes of it.
+priv fn push_shown(mut b: std.bytes.Bytes, c: u8) {
+    if c >= 32 && c < 127 && c != '\\' { b.push_byte(c); return }
+    b.push_byte('\\')
+    let named: u8 = match c { 7u8 => 'a', 12u8 => 'f', 13u8 => 'r', 9u8 => 't', 11u8 => 'v', 10u8 => 'n', '\\' => '\\', _ => 0u8 }
+    if named != 0 { b.push_byte(named); return }
+    b.push_byte('o')
+    if c >= 128 { b.push_str("37777777") }
+    b.push_byte(48u8 + (c >> 6u8) + (if c >= 128 { 4u8 } else { 0u8 }))
+    b.push_byte(48u8 + ((c >> 3u8) & 7u8))
+    b.push_byte(48u8 + (c & 7u8))
+}
+
+/// `debug_print_input`.
+priv fn show_input(mut r: Run) needs { host.HostSys } fails { Stop } {
+    let b: std.bytes.Bytes = text("INPUT:   '")
+    if r.input >= 0 && r.files.ins[r.input.to_u64()].fd == 0 { b.push_str("STDIN") } else { b.push_bytes(r.in_name) }
+    b.push_str("' line ")
+    b.push_u64(r.line_number)
+    b.push_byte('\n')
+    put(mut r.files, b)?
+    show_space(mut r, false)?
+}
+
+/// `debug_print_line`.
+priv fn show_space(mut r: Run, hold: bool) needs { host.HostSys } fails { Stop } {
+    let b: std.bytes.Bytes = text(if hold { "HOLD:    " } else { "PATTERN: " })
+    for c in (if hold { r.hold.view_of() } else { r.line.view_of() }) { push_shown(mut b, c) }
+    b.push_byte('\n')
+    put(mut r.files, b)?
+}
+
+/// What `do_subst` prints about a match.
+priv fn show_registers(mut r: Run) needs { host.HostSys } fails { Stop } {
+    let b: std.bytes.Bytes = text("MATCHED REGEX REGISTERS\n")
+    let i: u64 = 0
+    while 2 * i < r.regs.len() && r.regs[2 * i] != -1 {
+        let from: u64 = r.regs[2 * i].to_u64()
+        let to: u64 = r.regs[2 * i + 1].to_u64()
+        b.push_str("  regex[$i] = $from-$to '")
+        b.push_bytes(r.line.buf.view_range(r.line.start + from, r.line.start + to))
+        b.push_str("'\n")
+        i += 1
+    }
+    put(mut r.files, b)?
+}
+
+priv fn push_regex(mut b: std.bytes.Bytes, p: Program, which: i64) {
+    b.push_byte('/')
+    if which >= 0 { for c in p.regexes[which.to_u64()].pat.view_of() { if c == '/' { b.push_str("\\/") } else { push_shown(mut b, c) } } }
+    b.push_byte('/')
+}
+
+priv fn push_addr(mut b: std.bytes.Bytes, p: Program, a: Addr) {
+    match a.kind {
+        .Null => b.push_str("[ADDR-NULL]"),
+        .Regex => {
+            push_regex(mut b, p, a.regex)
+            if a.regex >= 0 {
+                if p.regexes[a.regex.to_u64()].icase { b.push_byte('I') }
+                if p.regexes[a.regex.to_u64()].multiline { b.push_byte('M') }
+            }
+        },
+        .Num => b.push_u64(a.n),
+        .Mod => { b.push_u64(a.n); b.push_byte('~'); b.push_u64(a.step) },
+        .Step => { b.push_byte('+'); b.push_u64(a.step) },
+        .StepMod => { b.push_byte('~'); b.push_u64(a.step) },
+        .Last => b.push_byte('$'),
+    }
+}
+
+/// `debug_print_subst`.
+priv fn push_subst(mut b: std.bytes.Bytes, p: Program, s: Subst) {
+    push_regex(mut b, p, s.regex)
+    let last: u8 = ASIS
+    for part in s.parts {
+        if part.kind != last {
+            b.push_byte('\\')
+            if part.kind == ASIS { b.push_byte('E') }
+            else if part.kind == UPPERCASE { b.push_byte('U') }
+            else if part.kind == LOWERCASE { b.push_byte('L') }
+            else if (part.kind & MODIFIERS) == UPPERCASE_FIRST { b.push_byte('u') }
+            else if (part.kind & MODIFIERS) == LOWERCASE_FIRST { b.push_byte('l') }
+            last = part.kind
+        }
+        b.push_bytes(part.prefix)
+        if part.group == 0 { b.push_byte('&') } else if part.group > 0 { b.push_byte('\\'); b.push_i64(part.group) }
+    }
+    b.push_byte('/')
+    if s.regex >= 0 {
+        if p.regexes[s.regex.to_u64()].icase { b.push_byte('i') }
+        if p.regexes[s.regex.to_u64()].multiline { b.push_byte('m') }
+    }
+    if s.global { b.push_byte('g') }
+    if s.eval { b.push_byte('e') }
+    if s.print != 0 { b.push_byte('p') }
+    if s.number != 0 { b.push_u64(s.number) }
+    if s.out >= 0 { b.push_byte('w'); b.push_bytes(p.writes[s.out.to_u64()].name) }
+}
+
+/// `debug_print_command`.
+priv fn push_command(mut b: std.bytes.Bytes, o: Options, p: Program, i: u64, mut level: i64) {
+    let c: Command = p.commands[i]
+    if c.cmd == '}' { level -= 1 }
+    for _i in 0i64..std.num.max(level, 0i64) { b.push_str("  ") }
+    if c.a1 is .Some(a) { push_addr(mut b, p, a) }
+    if c.a2 is .Some(a) { b.push_byte(','); push_addr(mut b, p, a) }
+    if c.bang != (c.cmd == '{') { b.push_byte('!') }
+    if c.a1 is .Some(_) { b.push_byte(' ') }
+    b.push_byte(c.cmd)
+    match c.cmd {
+        ':' => b.push_bytes(c.name),
+        'a' | 'c' | 'i' => { b.push_byte('\\'); if c.text is .Some(t) { b.push_bytes(t) } },
+        'e' => { b.push_byte(' '); if c.text is .Some(t) { b.push_bytes(t) } },
+        'b' | 't' | 'T' => if c.jump < p.commands.len() && p.commands[c.jump].cmd == ':' { b.push_byte(' '); b.push_bytes(p.commands[c.jump].name) },
+        'l' | 'L' | 'q' | 'Q' => if c.number != -1 { b.push_byte(' '); b.push_i64(c.number.to_i64()) },
+        'r' => { b.push_byte(' '); b.push_bytes(c.name) },
+        'R' => { b.push_byte(' '); b.push_bytes(p.reads[c.which.to_u64()].name) },
+        'w' | 'W' => b.push_bytes(p.writes[c.which.to_u64()].name),
+        's' => push_subst(mut b, p, p.substs[c.which.to_u64()]),
+        'y' => {
+            // By bytes, only those that change are listed, in their own order.
+            let map: [u8; 256] = [0u8; 256]
+            for k in 0u64..256u64 { map[k] = k.to_u8() }
+            if !o.utf8 { for k in 0u64..c.pairs.len() / 2 { map[c.pairs[2 * k].byte(0u64).to_u64()] = c.pairs[2 * k + 1].byte(0u64) } }
+            for side in 0u64..2u64 {
+                b.push_byte('/')
+                if o.utf8 { for k in 0u64..c.pairs.len() / 2 { b.push_bytes(c.pairs[2 * k + side]) } }
+                else { for k in 0u64..256u64 { if map[k] != k.to_u8() { b.push_byte(if side == 0 { k.to_u8() } else { map[k] }) } } }
+            }
+            b.push_byte('/')
+        },
+        _ => (),
+    }
+    b.push_byte('\n')
+    if c.cmd == '{' { level += 1 }
+}
+
+priv fn show_command(mut r: Run, i: u64, before: str) needs { host.HostSys } fails { Stop } {
+    let b: std.bytes.Bytes = text(before)
+    let level: i64 = r.level
+    push_command(mut b, r.o, r.p, i, mut level)
+    r.level = level
+    put(mut r.files, b)?
+}
+
+/// `debug_print_program`.
+pub fn show_program(mut f: Files, o: Options, p: Program) needs { host.HostSys } fails { Stop } {
+    let b: std.bytes.Bytes = text("SED PROGRAM:\n")
+    let level: i64 = 1
+    for i in 0u64..p.commands.len() { push_command(mut b, o, p, i, mut level) }
+    put(mut f, b)?
+}

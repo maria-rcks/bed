@@ -1,0 +1,702 @@
+/// The automaton GNU sed asks before glibc: gnulib's `dfa.c`, as it is in sed 4.9. It reads the pattern
+/// once more, its own way, and where it finds nothing glibc isn't asked. The two differ on malformed
+/// text, so this has to be here for the same answers. It is built differently, from the same tokens.
+namespace gnuregex
+
+// Tokens in postfix order. Below 256 they are bytes; from CSET on, sets.
+priv const T_END: i64 = -1
+priv const T_EMPTY: i64 = 256
+priv const T_QMARK: i64 = 257
+priv const T_STAR: i64 = 258
+priv const T_PLUS: i64 = 259
+priv const T_REPMN: i64 = 260
+priv const T_CAT: i64 = 261
+priv const T_OR: i64 = 262
+priv const T_LPAREN: i64 = 263
+priv const T_RPAREN: i64 = 264
+priv const T_WCHAR: i64 = 265
+priv const T_ANYCHAR: i64 = 266
+priv const T_BEG: i64 = 267
+priv const T_BEGLINE: i64 = 268
+priv const T_ENDLINE: i64 = 269
+priv const T_BEGWORD: i64 = 270
+priv const T_ENDWORD: i64 = 271
+priv const T_LIMWORD: i64 = 272
+priv const T_NOTLIMWORD: i64 = 273
+priv const T_BACKREF: i64 = 274
+priv const T_MBCSET: i64 = 275
+priv const T_CSET: i64 = 276
+
+/// Not a single byte.
+priv const NO_BYTE: i64 = -1
+
+// What a character is to an edge.
+priv const NEXT_NONE: u8 = 1
+priv const NEXT_LETTER: u8 = 2
+priv const NEXT_LINE: u8 = 4
+
+/// The reader of the pattern.
+priv struct Lexer {
+    at: u64 = 0
+    last: i64 = T_END
+    parens: i64 = 0
+    min: i64 = 0
+    max: i64 = 0
+    wc: u32 = 0
+    /// Characters past ASCII in the last bracket.
+    chars: Vec<u32>
+    cset: i64 = -1
+    start: bool = true
+    tok: i64 = T_END
+    tokens: Vec<i64>
+    sets: Vec<[u64; 4]>
+    x: Syntax
+}
+
+/// What `dfa.c` would complain about. sed stops then, unless `POSIXLY_CORRECT` is set and it is a warning.
+pub const CONFUSED: str = "character class syntax is [[:space:]], not [:space:]"
+
+@derive(Copy)
+priv struct Follow { at: u64, constraint: u32 }
+
+/// A searching automaton: whether a match ends anywhere.
+pub struct Filter {
+    leaves: Vec<i64>
+    sets: Vec<[u64; 4]>
+    /// What can come after each leaf, and under which constraint.
+    follows: Vec<Vec<Follow>>
+    /// For each state, the leaves it has passed.
+    states: Vec<Vec<u64>>
+    before: Vec<u8>
+    /// Which kinds of next character make it a match.
+    accepts: Vec<u8>
+    table: Vec<i32>
+    kinds: [u8; 256]
+    contexts: bool
+}
+
+pub struct Check {
+    /// False when every text must go to glibc.
+    known: bool
+    filter: Filter
+    /// Whether a yes needs no second opinion when nobody asks where.
+    exact: bool
+}
+
+/// `dfacomp`. `eol` is the byte lines end with, and `warns` whether a doubtful `[:space:]` is an error.
+pub fn Check.compile(pat: [u8], x: Syntax, eol: u8, warns: bool) -> Check fails { BadPattern } {
+    let l: Lexer = Lexer { chars: [], tokens: [], sets: [], x }
+    l.tokens.push(T_BEG)
+    l.tok = lex(mut l, pat, warns)?
+    regexp(mut l, pat, warns)?
+    if l.tok != T_END { fail BadPattern { why: "unbalanced )" } }
+    l.tokens.push(T_END)
+    l.tokens.push(T_CAT)
+    l.tokens.push(T_CAT)
+    let supported: bool = true
+    let any: bool = false
+    let plain: bool = false
+    for t in l.tokens {
+        if t == T_BACKREF { supported = false; any = true }
+        else if t >= T_BEGWORD && t <= T_NOTLIMWORD { if x.utf8 { supported = false } }
+        else if (t >= 0 && t < 256) || t >= T_CSET { plain = true }
+    }
+    if supported { return Check { known: true, filter: Filter.build(l.tokens, move l.sets, eol), exact: true } }
+    if !plain || !(any || x.utf8) { return Check { known: false, filter: Filter.build([T_END], [], eol), exact: false } }
+    // `dfassbuild`: what isn't known may be any text at all.
+    let loose: Vec<i64> = []
+    l.sets.push([EVERY; 4])
+    let all: i64 = T_CSET + l.sets.len().to_i64() - 1
+    let i: u64 = 0
+    while i < l.tokens.len() {
+        let t: i64 = l.tokens[i]
+        i += 1
+        if t == T_BACKREF {
+            loose.push(all)
+            loose.push(T_STAR)
+            if i < l.tokens.len() && (l.tokens[i] == T_QMARK || l.tokens[i] == T_STAR || l.tokens[i] == T_PLUS) { i += 1 }
+        } else if x.utf8 && t >= T_BEGWORD && t <= T_NOTLIMWORD { loose.push(T_EMPTY) }
+        else { loose.push(t) }
+    }
+    Check { known: true, filter: Filter.build(loose, move l.sets, eol), exact: false }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------------------------------------
+
+/// `fetch_wc`: the next byte, or [[NO_BYTE]] for a longer character.
+priv fn fetch_wide(mut l: Lexer, pat: [u8]) -> i64 {
+    let c: u8 = pat[l.at]
+    if !l.x.utf8 || c < 128 {
+        l.wc = c.to_u32()
+        l.at += 1
+        return c.to_i64()
+    }
+    let st: MbState = MbState {}
+    let wc: u32 = 0
+    let n: i64 = next_char(pat, l.at, pat.len - l.at, mut st, mut wc)
+    if n > 0 {
+        l.wc = wc
+        l.at += n.to_u64()
+        return if n == 1 { c.to_i64() } else { NO_BYTE }
+    }
+    l.wc = WEOF
+    l.at += 1
+    c.to_i64()
+}
+
+priv fn fetch_inside(mut l: Lexer, pat: [u8]) -> i64 fails { BadPattern } {
+    if l.at >= pat.len { fail BadPattern { why: "unbalanced [" } }
+    fetch_wide(mut l, pat)
+}
+
+priv fn set_index(mut l: Lexer, set: [u64; 4]) -> i64 {
+    l.sets.push(set)
+    l.sets.len().to_i64() - 1
+}
+
+priv fn is_letter(c: i64) -> bool { c >= 0 && c < 128 && byte_in_class(c.to_u8(), ALPHA) }
+
+priv fn set_both_cases(mut set: [u64; 4], c: i64) {
+    set_bit(mut set, to_upper(c.to_u32()).to_u8())
+    set_bit(mut set, to_lower(c.to_u32()).to_u8())
+}
+
+/// `parse_bracket_exp`, from after the `[`.
+priv fn bracket(mut l: Lexer, pat: [u8], warns: bool) -> i64 fails { BadPattern } {
+    let known: bool = true
+    l.chars.clear()
+    let set: [u64; 4] = [0u64; 4]
+    let c: i64 = fetch_inside(mut l, pat)?
+    let invert: bool = c == '^'
+    if invert {
+        c = fetch_inside(mut l, pat)?
+        known = !l.x.utf8
+    }
+    let wc: u32 = l.wc
+    // Bits: a colon first, a colon last, other characters, ranges or classes.
+    let colons: u32 = if c == ':' { 1u32 } else { 0u32 }
+    let c1: i64 = 0
+    let wc1: u32 = 0
+    loop {
+        let have: bool = false
+        colons &= 13u32
+        let done: bool = false
+        if c == '[' {
+            c1 = fetch_inside(mut l, pat)?
+            wc1 = l.wc
+            have = true
+            if c1 == ':' || c1 == '.' || c1 == '=' {
+                let name: std.bytes.Bytes = std.bytes.Bytes.new()
+                let long: bool = false
+                loop {
+                    c = fetch_inside(mut l, pat)?
+                    if l.at >= pat.len || (c == c1 && pat[l.at] == ']') { break }
+                    if name.len() < 32 { name.push_byte(if c == NO_BYTE { 255u8 } else { c.to_u8() }) } else { long = true }
+                }
+                c = fetch_inside(mut l, pat)?
+                wc = l.wc
+                if c1 == ':' {
+                    let .Some(named) = class_named(name.view_of()) else { fail BadPattern { why: "invalid character class" } }
+                    if long { fail BadPattern { why: "invalid character class" } }
+                    let class: u8 = if l.x.icase && (named == UPPER || named == LOWER) { ALPHA } else { named }
+                    if l.x.utf8 && class != DIGIT { known = false } else {
+                        for b in 0u64..128u64 { if byte_in_class(b.to_u8(), class) { set_bit(mut set, b.to_u8()) } }
+                    }
+                } else { known = false }
+                colons |= 8u32
+                c1 = fetch_inside(mut l, pat)?
+                wc1 = l.wc
+                done = true
+            }
+        }
+        if !done {
+            if !have {
+                c1 = fetch_inside(mut l, pat)?
+                wc1 = l.wc
+            }
+            if c1 == '-' {
+                let c2: i64 = fetch_inside(mut l, pat)?
+                let wc2: u32 = l.wc
+                if c2 == '[' && l.at < pat.len && pat[l.at] == '.' {
+                    known = false
+                    c2 = 93
+                }
+                if c2 == ']' { l.at -= 1 } else {
+                    colons |= 8u32
+                    c1 = fetch_inside(mut l, pat)?
+                    wc1 = l.wc
+                    if wc != wc2 || wc == WEOF {
+                        if !l.x.utf8 || (c >= '0' && c <= '9' && c2 >= '0' && c2 <= '9') {
+                            for b in c..c2 + 1 { if l.x.icase && is_letter(b) { set_both_cases(mut set, b) } else { set_bit(mut set, b.to_u8()) } }
+                        } else { known = false }
+                        done = true
+                    }
+                }
+            }
+        }
+        if !done {
+            colons |= if c == ':' { 2u32 } else { 4u32 }
+            if !l.x.utf8 {
+                if l.x.icase && is_letter(c) { set_both_cases(mut set, c) } else { set_bit(mut set, c.to_u8()) }
+            } else if wc == WEOF { known = false }
+            else {
+                if wc < 128 { set_bit(mut set, wc.to_u8()) } else { l.chars.push(wc) }
+                if l.x.icase { for f in folded(wc) { if f < 128 { set_bit(mut set, f.to_u8()) } else { l.chars.push(f) } } }
+            }
+        }
+        wc = wc1
+        c = c1
+        if c == ']' { break }
+    }
+    if colons == 7 && warns { fail BadPattern { why: CONFUSED } }
+    if !known { return T_BACKREF }
+    if l.x.utf8 && (invert || l.chars.len() > 0) {
+        l.cset = if no_bits(set) { -1i64 } else { set_index(mut l, set) }
+        return T_MBCSET
+    }
+    if invert {
+        for k in 0u64..4u64 { set[k] ^= EVERY }
+        if l.x.multiline { clear_bit(mut set, '\n') }
+    }
+    T_CSET + set_index(mut l, set)
+}
+
+/// Small letters whose capital has another small letter.
+priv const LONESOME: [u32; 19] = [
+    0xb5u32, 0x131u32, 0x17fu32, 0x1c5u32, 0x1c8u32, 0x1cbu32, 0x1f2u32, 0x345u32, 0x3c2u32, 0x3d0u32,
+    0x3d1u32, 0x3d5u32, 0x3d6u32, 0x3f0u32, 0x3f1u32, 0x3f2u32, 0x3f5u32, 0x1e9bu32, 0x1fbeu32,
+]
+
+/// `case_folded_counterparts`.
+priv fn folded(c: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let up: u32 = to_upper(c)
+    let low: u32 = to_lower(up)
+    if up != c { out.push(up) }
+    if low != up && low != c && to_upper(low) == up { out.push(low) }
+    for l in LONESOME { if l != low && l != up && l != c && to_upper(l) == up { out.push(l) } }
+    out
+}
+
+priv fn lex(mut l: Lexer, pat: [u8], warns: bool) -> i64 fails { BadPattern } {
+    let t: i64 = lex_one(mut l, pat, warns)?
+    l.last = t
+    t
+}
+
+priv fn lex_one(mut l: Lexer, pat: [u8], warns: bool) -> i64 fails { BadPattern } {
+    let x: Syntax = l.x
+    if l.at >= pat.len { return T_END }
+    let c: i64 = fetch_wide(mut l, pat)
+    let escaped: bool = c == '\\'
+    if escaped {
+        if l.at >= pat.len { fail BadPattern { why: "unfinished \\ escape" } }
+        c = fetch_wide(mut l, pat)
+    }
+    if !escaped {
+        if c == '^' { if x.extended || l.last == T_END || l.last == T_LPAREN || l.last == T_OR { return T_BEGLINE } }
+        else if c == '$' {
+            let left: u64 = pat.len - l.at
+            // The next sign, after its backslash in a basic pattern.
+            let skip: u64 = if !x.extended && left > 0 && pat[l.at] == '\\' { 1u64 } else { 0u64 }
+            let need: u64 = if x.extended { 0u64 } else { 1u64 }
+            let next: u8 = if left > need { pat[l.at + skip] } else { 0u8 }
+            if x.extended || left == 0 || (left > need && (next == ')' || next == '|')) { return T_ENDLINE }
+        }
+        else if c == '*' { if !l.start || x.extended { return T_STAR } }
+        else if c == '.' {
+            l.start = false
+            if x.utf8 { return T_ANYCHAR }
+            let all: [u64; 4] = [EVERY; 4]
+            if x.multiline { clear_bit(mut all, '\n') }
+            return T_CSET + set_index(mut l, all)
+        }
+        else if c == '[' {
+            l.start = false
+            return bracket(mut l, pat, warns)?
+        }
+    } else {
+        if c >= '1' && c <= '9' {
+            l.start = false
+            return T_BACKREF
+        }
+        if !x.no_gnu_ops {
+            if c == 96 { return T_BEGLINE }
+            if c == 39 { return T_ENDLINE }
+            if c == '<' { return T_BEGWORD }
+            if c == '>' { return T_ENDWORD }
+            if c == 'b' { return T_LIMWORD }
+            if c == 'B' { return T_NOTLIMWORD }
+            if c == 's' || c == 'S' || c == 'w' || c == 'W' {
+                l.start = false
+                // To this automaton only the ASCII part of a class is certain, so it leaves it to glibc.
+                if x.utf8 { return T_BACKREF }
+                let set: [u64; 4] = [0u64; 4]
+                let space: bool = c == 's' || c == 'S'
+                for b in 0u64..128u64 { if (space && byte_in_class(b.to_u8(), SPACE)) || (!space && is_word_byte(b.to_u8())) { set_bit(mut set, b.to_u8()) } }
+                if c == 'S' || c == 'W' { for k in 0u64..4u64 { set[k] ^= EVERY } }
+                return T_CSET + set_index(mut l, set)
+            }
+        }
+    }
+    // These are operators with a backslash in basic patterns and without in extended ones.
+    if escaped != x.extended {
+        if (c == '?' || c == '+') && !x.limited_ops { if !l.start || x.extended { return if c == '?' { T_QMARK } else { T_PLUS } } }
+        else if c == '{' { if repeat(mut l, pat)? { return T_REPMN } }
+        else if c == '|' && !x.limited_ops { l.start = true; return T_OR }
+        else if c == '(' {
+            l.parens += 1
+            l.start = true
+            return T_LPAREN
+        }
+        else if c == ')' && !(l.parens == 0 && x.lone_paren) {
+            l.parens -= 1
+            l.start = false
+            return T_RPAREN
+        }
+    }
+    l.start = false
+    if x.utf8 { return T_WCHAR }
+    if x.icase && is_letter(c) {
+        let set: [u64; 4] = [0u64; 4]
+        set_both_cases(mut set, c)
+        return T_CSET + set_index(mut l, set)
+    }
+    c
+}
+
+/// Reads the numbers of `{m,n}`. False when the `{` is a character.
+priv fn repeat(mut l: Lexer, pat: [u8]) -> bool fails { BadPattern } {
+    let i: u64 = l.at
+    l.min = -1
+    l.max = -1
+    while i < pat.len && pat[i] >= '0' && pat[i] <= '9' {
+        let v: i64 = (pat[i] - '0').to_i64()
+        l.min = if l.min < 0 { v } else { std.num.min(32768i64, l.min * 10 + v) }
+        i += 1
+    }
+    if i < pat.len {
+        if pat[i] != ',' { l.max = l.min } else {
+            if l.min < 0 { l.min = 0 }
+            i += 1
+            while i < pat.len && pat[i] >= '0' && pat[i] <= '9' {
+                let v: i64 = (pat[i] - '0').to_i64()
+                l.max = if l.max < 0 { v } else { std.num.min(32768i64, l.max * 10 + v) }
+                i += 1
+            }
+        }
+    }
+    let good: bool = true
+    if !l.x.extended {
+        good = i < pat.len && pat[i] == '\\'
+        i += 1
+    }
+    good = good && i < pat.len && pat[i] == '}' && l.min >= 0 && (l.max < 0 || l.min <= l.max)
+    if l.start && !l.x.extended { return false }
+    if !good { fail BadPattern { why: "invalid content of \\{\\}" } }
+    if l.max > 32767 { fail BadPattern { why: "regular expression too big" } }
+    l.at = i + 1
+    l.start = false
+    true
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------------------------------------
+
+priv fn put_wide(mut l: Lexer, wc: u32) {
+    let buf: [u8; 6] = [0u8; 6]
+    let n: u64 = put_char(wc, mut buf)
+    if n == 0 { n = 1 }
+    l.tokens.push(buf[0].to_i64())
+    for i in 1u64..n {
+        l.tokens.push(buf[i].to_i64())
+        l.tokens.push(T_CAT)
+    }
+}
+
+priv fn put_set(mut l: Lexer, lo: u8, hi: u8, lo2: u8, hi2: u8, line: bool) {
+    let set: [u64; 4] = [0u64; 4]
+    for c in lo.to_u64()..hi.to_u64() + 1 { set_bit(mut set, c.to_u8()) }
+    for c in lo2.to_u64()..hi2.to_u64() + 1 { set_bit(mut set, c.to_u8()) }
+    if line { clear_bit(mut set, '\n') }
+    let at: i64 = set_index(mut l, set)
+    l.tokens.push(T_CSET + at)
+}
+
+/// `add_utf8_anychar`: every well-formed character, byte by byte.
+priv fn put_any(mut l: Lexer) {
+    put_set(mut l, 0, 0x7f, 0x7f, 0x7f, l.x.multiline)
+    put_set(mut l, 0xc2, 0xdf, 0xdf, 0xdf, false)
+    l.tokens.push(0xe0)
+    put_set(mut l, 0xa0, 0xbf, 0xbf, 0xbf, false)
+    l.tokens.push(T_CAT); l.tokens.push(T_OR)
+    l.tokens.push(0xed)
+    put_set(mut l, 0x80, 0x9f, 0x9f, 0x9f, false)
+    l.tokens.push(T_CAT); l.tokens.push(T_OR)
+    put_set(mut l, 0xe1, 0xec, 0xee, 0xef, false)
+    l.tokens.push(0xf0)
+    put_set(mut l, 0x90, 0xbf, 0xbf, 0xbf, false)
+    l.tokens.push(T_CAT); l.tokens.push(T_OR)
+    l.tokens.push(0xf4)
+    put_set(mut l, 0x80, 0x8f, 0x8f, 0x8f, false)
+    l.tokens.push(T_CAT); l.tokens.push(T_OR)
+    put_set(mut l, 0xf1, 0xf3, 0xf3, 0xf3, false)
+    for _i in 0u64..3u64 {
+        put_set(mut l, 0x80, 0xbf, 0xbf, 0xbf, false)
+        l.tokens.push(T_CAT); l.tokens.push(T_OR)
+    }
+}
+
+priv fn atom(mut l: Lexer, pat: [u8], warns: bool) fails { BadPattern } {
+    let t: i64 = l.tok
+    if t == T_LPAREN {
+        l.tok = lex(mut l, pat, warns)?
+        regexp(mut l, pat, warns)?
+        if l.tok != T_RPAREN { fail BadPattern { why: "unbalanced (" } }
+        l.tok = lex(mut l, pat, warns)?
+        return
+    }
+    if t == T_WCHAR {
+        if l.wc == WEOF { l.tokens.push(T_BACKREF) } else {
+            let wc: u32 = l.wc
+            put_wide(mut l, wc)
+            if l.x.icase { for f in folded(wc) { put_wide(mut l, f); l.tokens.push(T_OR) } }
+        }
+    } else if t == T_ANYCHAR { put_any(mut l) }
+    else if t == T_MBCSET {
+        let more: bool = false
+        let chars: Vec<u32> = std.mem.replace(mut l.chars, [])
+        for wc in chars {
+            put_wide(mut l, wc)
+            if more { l.tokens.push(T_OR) }
+            more = true
+        }
+        if l.cset != -1 {
+            l.tokens.push(T_CSET + l.cset)
+            if more { l.tokens.push(T_OR) }
+        }
+    } else if (t >= 0 && t < 256) || t >= T_CSET || (t >= T_BEG && t <= T_BACKREF) { l.tokens.push(t) }
+    else {
+        l.tokens.push(T_EMPTY)
+        return
+    }
+    l.tok = lex(mut l, pat, warns)?
+}
+
+/// The number of tokens of the part that ends before `end`.
+priv fn part_size(tokens: [i64], end: u64) -> u64 {
+    let need: u64 = 1
+    let i: u64 = end
+    while need > 0 {
+        i -= 1
+        let t: i64 = tokens[i]
+        if t == T_CAT || t == T_OR { need += 1 } else if !(t == T_QMARK || t == T_STAR || t == T_PLUS) { need -= 1 }
+    }
+    end - i
+}
+
+priv fn closure(mut l: Lexer, pat: [u8], warns: bool) fails { BadPattern } {
+    atom(mut l, pat, warns)?
+    while l.tok == T_QMARK || l.tok == T_STAR || l.tok == T_PLUS || l.tok == T_REPMN {
+        if l.tok != T_REPMN {
+            l.tokens.push(l.tok)
+            l.tok = lex(mut l, pat, warns)?
+            continue
+        }
+        let size: u64 = part_size(l.tokens, l.tokens.len())
+        let from: u64 = l.tokens.len() - size
+        if l.min == 0 && l.max == 0 {
+            l.tokens.truncate(from)
+            l.tok = lex(mut l, pat, warns)?
+            closure(mut l, pat, warns)?
+            continue
+        }
+        if l.max < 0 { l.tokens.push(T_PLUS) }
+        if l.min == 0 { l.tokens.push(T_QMARK) }
+        let i: i64 = 1
+        while i < l.min || i < l.max {
+            for k in 0u64..size { l.tokens.push(l.tokens[from + k]) }
+            if i >= l.min { l.tokens.push(T_QMARK) }
+            l.tokens.push(T_CAT)
+            i += 1
+        }
+        l.tok = lex(mut l, pat, warns)?
+    }
+}
+
+priv fn branch(mut l: Lexer, pat: [u8], warns: bool) fails { BadPattern } {
+    closure(mut l, pat, warns)?
+    while l.tok != T_RPAREN && l.tok != T_OR && l.tok >= 0 {
+        closure(mut l, pat, warns)?
+        l.tokens.push(T_CAT)
+    }
+}
+
+priv fn regexp(mut l: Lexer, pat: [u8], warns: bool) fails { BadPattern } {
+    branch(mut l, pat, warns)?
+    while l.tok == T_OR {
+        l.tok = lex(mut l, pat, warns)?
+        branch(mut l, pat, warns)?
+        l.tokens.push(T_OR)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The automaton
+// ---------------------------------------------------------------------------------------------------------
+
+/// Three bits for what is before, for each of the three kinds of what is next: none, letter, line.
+priv const FREE: u32 = 0o777
+
+priv fn constraint_of(t: i64) -> u32 {
+    if t == T_BEGLINE { 0o444u32 } else if t == T_ENDLINE { 0o700u32 } else if t == T_BEGWORD { 0o050u32 }
+    else if t == T_ENDWORD { 0o202u32 } else if t == T_LIMWORD { 0o252u32 } else if t == T_NOTLIMWORD { 0o525u32 }
+    else { 0u32 }
+}
+
+priv struct Part { nullable: bool, first: Vec<u64>, last: Vec<u64> }
+
+/// The most states kept before starting over.
+priv const MOST_STATES: u64 = 1024
+
+pub fn Filter.build(tokens: [i64], move sets: Vec<[u64; 4]>, eol: u8) -> Filter {
+    // `dfaanalyze`: what can follow each leaf.
+    let leaves: Vec<i64> = []
+    let direct: Vec<Vec<u64>> = []
+    let stack: Vec<Part> = []
+    for t in tokens {
+        if t == T_EMPTY { stack.push(Part { nullable: true, first: [], last: [] }) }
+        else if t == T_STAR || t == T_PLUS || t == T_QMARK {
+            let k: u64 = stack.len() - 1
+            if t != T_QMARK { for a in stack[k].last { for b in stack[k].first { add_leaf(mut direct[a], b) } } }
+            if t != T_PLUS { stack[k].nullable = true }
+        } else if t == T_CAT || t == T_OR {
+            let .Some(right) = stack.try_pop() else { break }
+            let k: u64 = stack.len() - 1
+            if t == T_CAT {
+                for a in stack[k].last { for b in right.first { add_leaf(mut direct[a], b) } }
+                if stack[k].nullable { for b in right.first { stack[k].first.push(b) } }
+                if right.nullable { for b in right.last { stack[k].last.push(b) } } else { stack[k].last = right.last.clone() }
+                stack[k].nullable = stack[k].nullable && right.nullable
+            } else {
+                for b in right.first { stack[k].first.push(b) }
+                for b in right.last { stack[k].last.push(b) }
+                stack[k].nullable = stack[k].nullable || right.nullable
+            }
+        } else {
+            let at: u64 = leaves.len()
+            leaves.push(t)
+            direct.push([])
+            stack.push(Part { nullable: false, first: [at], last: [at] })
+        }
+    }
+    // `epsclosure`: edges are no text, they only narrow what comes after.
+    let contexts: bool = false
+    let follows: Vec<Vec<Follow>> = []
+    for a in 0u64..leaves.len() {
+        if constraint_of(leaves[a]) != 0 { contexts = true }
+        let seen: Vec<Follow> = []
+        let todo: Vec<Follow> = []
+        if constraint_of(leaves[a]) == 0 { for b in direct[a] { todo.push(Follow { at: b, constraint: FREE }) } }
+        while todo.try_pop() is .Some(f) {
+            let fresh: u32 = f.constraint
+            let known: bool = false
+            for i in 0u64..seen.len() {
+                if seen[i].at != f.at { continue }
+                known = true
+                fresh = f.constraint & (FREE ^ seen[i].constraint)
+                seen[i].constraint |= f.constraint
+                break
+            }
+            if fresh == 0 { continue }
+            if !known { seen.push(f) }
+            let must: u32 = constraint_of(leaves[f.at])
+            if must != 0 && (f.constraint & must) != 0 { for b in direct[f.at] { todo.push(Follow { at: b, constraint: f.constraint & must }) } }
+        }
+        let real: Vec<Follow> = []
+        for f in seen { if constraint_of(leaves[f.at]) == 0 { real.push(f) } }
+        follows.push(real)
+    }
+    let kinds: [u8; 256] = [NEXT_NONE; 256]
+    for c in 0u64..256u64 { if is_word_byte(c.to_u8()) { kinds[c] = NEXT_LETTER } }
+    kinds[eol.to_u64()] = NEXT_LINE
+    let f: Filter = Filter { leaves: move leaves, sets: move sets, follows: move follows, states: [], before: [], accepts: [], table: [], kinds, contexts }
+    f.start()
+    f
+}
+
+priv fn add_leaf(mut v: Vec<u64>, x: u64) { if !v.contains(x) { v.push(x) } }
+
+/// Whether the constraint holds between a character of kind `before` and one of kind `next`.
+priv fn holds(constraint: u32, before: u8, next: u8) -> bool {
+    let shift: u32 = if next == NEXT_NONE { 0u32 } else if next == NEXT_LETTER { 3u32 } else { 6u32 }
+    ((constraint >> shift) & before.to_u32()) != 0
+}
+
+pub fn Filter.start(mut f: Filter) {
+    f.states.clear()
+    f.before.clear()
+    f.accepts.clear()
+    f.table.clear()
+    let _ = f.state([0u64], NEXT_LINE)
+}
+
+/// The state that has passed `at`, after a character of kind `before`.
+pub fn Filter.state(mut f: Filter, at: [u64], before: u8) -> i32 {
+    for i in 0u64..f.states.len() {
+        if f.before[i] == before && f.states[i].len() == at.len {
+            let same: bool = true
+            for k in 0u64..at.len { if f.states[i][k] != at[k] { same = false; break } }
+            if same { return i.to_i32() }
+        }
+    }
+    let accepts: u8 = 0
+    for a in at {
+        for n in f.follows[a] {
+            if f.leaves[n.at] != T_END { continue }
+            for k in [NEXT_NONE, NEXT_LETTER, NEXT_LINE] { if holds(n.constraint, before, k) { accepts |= k } }
+        }
+    }
+    f.states.push(at.to_vec())
+    f.before.push(before)
+    f.accepts.push(accepts)
+    for _i in 0u64..256u64 { f.table.push(-1) }
+    f.states.len().to_i32() - 1
+}
+
+pub fn Filter.next(mut f: Filter, state: u64, c: u8) -> i32 {
+    let kind: u8 = f.kinds[c.to_u64()]
+    // Every place may be where a match begins.
+    let to: Vec<u64> = [0]
+    for a in f.states[state] {
+        for n in f.follows[a] {
+            if !holds(n.constraint, f.before[state], kind) { continue }
+            let t: i64 = f.leaves[n.at]
+            if (t == c.to_i64() || (t >= T_CSET && has_bit(f.sets[(t - T_CSET).to_u64()], c))) && !to.contains(n.at) { to.push(n.at) }
+        }
+    }
+    to.sort()
+    if f.states.len() >= MOST_STATES {
+        // The state just left is gone then, so its table isn't filled in.
+        f.start()
+        return f.state(to, if f.contexts { kind } else { NEXT_LINE })
+    }
+    let s: i32 = f.state(to, if f.contexts { kind } else { NEXT_LINE })
+    f.table[state * 256 + c.to_u64()] = s
+    s
+}
+
+/// `dfaexec`: whether a match ends somewhere in `text`.
+pub fn Filter.finds(mut f: Filter, text: [u8]) -> bool {
+    let s: u64 = 0
+    for c in text {
+        if f.accepts[s] != 0 && (f.accepts[s] & f.kinds[c.to_u64()]) != 0 { return true }
+        let n: i32 = f.table[s * 256 + c.to_u64()]
+        if n < 0 { n = f.next(s, c) }
+        s = n.to_u64()
+    }
+    (f.accepts[s] & NEXT_LINE) != 0
+}

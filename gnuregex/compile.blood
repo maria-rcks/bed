@@ -1,0 +1,1020 @@
+/// From a pattern to glibc's automaton. Ported from glibc 2.41's `posix/regcomp.c`, whose steps and
+/// names it keeps: which of several matches a group holds depends on the order of the nodes made here.
+namespace gnuregex
+
+/// How a pattern is written and what it is for.
+@derive(Copy)
+pub struct Syntax {
+    extended: bool = false
+    /// `I`: case doesn't count.
+    icase: bool = false
+    /// `M`: `.` and `[^x]` don't take a new line.
+    multiline: bool = false
+    /// Nobody will ask what the groups hold.
+    no_sub: bool = false
+    /// A `)` without its `(` is a character.
+    lone_paren: bool = false
+    /// Without `\w`, `\b` and the like.
+    no_gnu_ops: bool = false
+    /// Without `\+`, `\?` and `\|`.
+    limited_ops: bool = false
+    utf8: bool = false
+}
+
+/// Why a pattern is refused, in glibc's words.
+pub struct BadPattern { why: str }
+
+priv const BAD_PATTERN: str = "Invalid regular expression"
+priv const BAD_COLLATE: str = "Invalid collation character"
+priv const BAD_CLASS: str = "Invalid character class name"
+priv const BAD_ESCAPE: str = "Trailing backslash"
+priv const BAD_BACKREF: str = "Invalid back reference"
+priv const BAD_BRACKET: str = "Unmatched [, [^, [:, [., or [="
+priv const BAD_PAREN: str = "Unmatched ( or \\("
+priv const BAD_BRACE: str = "Unmatched \\{"
+priv const BAD_CONTENT: str = "Invalid content of \\{\\}"
+priv const BAD_RANGE: str = "Invalid range end"
+priv const BAD_REPEAT: str = "Invalid preceding regular expression"
+priv const TOO_BIG: str = "Regular expression too big"
+priv const LONE_CLOSE: str = "Unmatched ) or \\)"
+
+// Kinds of nodes and tokens. Those with bit 3 take no text.
+priv const NON_TYPE: u8 = 0
+priv const CHARACTER: u8 = 1
+priv const END_OF_RE: u8 = 2
+priv const SIMPLE_BRACKET: u8 = 3
+priv const OP_BACK_REF: u8 = 4
+priv const OP_PERIOD: u8 = 5
+priv const COMPLEX_BRACKET: u8 = 6
+priv const OP_UTF8_PERIOD: u8 = 7
+priv const OP_OPEN_SUBEXP: u8 = 8
+priv const OP_CLOSE_SUBEXP: u8 = 9
+priv const OP_ALT: u8 = 10
+priv const OP_DUP_ASTERISK: u8 = 11
+priv const ANCHOR: u8 = 12
+priv const CONCAT: u8 = 16
+priv const SUBEXP: u8 = 17
+priv const OP_DUP_PLUS: u8 = 32
+priv const OP_DUP_QUESTION: u8 = 33
+priv const OP_OPEN_BRACKET: u8 = 34
+priv const OP_CLOSE_BRACKET: u8 = 35
+priv const OP_CHARSET_RANGE: u8 = 36
+priv const OP_OPEN_DUP_NUM: u8 = 37
+priv const OP_CLOSE_DUP_NUM: u8 = 38
+priv const OP_NON_MATCH_LIST: u8 = 39
+priv const OP_OPEN_COLL_ELEM: u8 = 40
+priv const OP_OPEN_EQUIV_CLASS: u8 = 41
+priv const OP_OPEN_CHAR_CLASS: u8 = 42
+priv const OP_WORD: u8 = 43
+priv const OP_NOTWORD: u8 = 44
+priv const OP_SPACE: u8 = 45
+priv const OP_NOTSPACE: u8 = 46
+priv const BACK_SLASH: u8 = 47
+
+priv fn is_epsilon(kind: u8) -> bool { (kind & 8u8) != 0 }
+
+// What must be before and after a node.
+priv const PREV_WORD: u32 = 0x01
+priv const PREV_NOTWORD: u32 = 0x02
+priv const NEXT_WORD: u32 = 0x04
+priv const NEXT_NOTWORD: u32 = 0x08
+priv const PREV_NEWLINE: u32 = 0x10
+priv const NEXT_NEWLINE: u32 = 0x20
+priv const PREV_BEGBUF: u32 = 0x40
+priv const NEXT_ENDBUF: u32 = 0x80
+priv const WORD_DELIM: u32 = 0x100
+priv const NOT_WORD_DELIM: u32 = 0x200
+priv const WORD_FIRST: u32 = 0x06
+priv const WORD_LAST: u32 = 0x09
+priv const INSIDE_WORD: u32 = 0x05
+priv const INSIDE_NOTWORD: u32 = 0x0a
+
+priv fn breaks_prev(constraint: u32, context: u32) -> bool {
+    ((constraint & PREV_WORD) != 0 && (context & CTX_WORD) == 0)
+        || ((constraint & PREV_NOTWORD) != 0 && (context & CTX_WORD) != 0)
+        || ((constraint & PREV_NEWLINE) != 0 && (context & CTX_NEWLINE) == 0)
+        || ((constraint & PREV_BEGBUF) != 0 && (context & CTX_BEGBUF) == 0)
+}
+
+priv fn breaks_next(constraint: u32, context: u32) -> bool {
+    ((constraint & NEXT_WORD) != 0 && (context & CTX_WORD) == 0)
+        || ((constraint & NEXT_NOTWORD) != 0 && (context & CTX_WORD) != 0)
+        || ((constraint & NEXT_NEWLINE) != 0 && (context & CTX_NEWLINE) == 0)
+        || ((constraint & NEXT_ENDBUF) != 0 && (context & CTX_ENDBUF) == 0)
+}
+
+/// `idx` is a group's number, an anchor's constraint, or the place of a bracket's set.
+@derive(Copy)
+pub struct Token {
+    kind: u8 = NON_TYPE
+    c: u8 = 0
+    idx: i64 = 0
+    constraint: u32 = 0
+    duplicated: bool = false
+    opt_subexp: bool = false
+    accept_mb: bool = false
+    word_char: bool = false
+}
+
+/// The characters past ASCII a bracket takes.
+pub struct CharSet { chars: Vec<u32>, ranges: Vec<u32>, classes: Vec<u8>, non_match: bool = false }
+
+@derive(Copy)
+pub struct Tree { up: i64 = -1, left: i64 = -1, right: i64 = -1, first: i64 = -1, next: i64 = -1, node: i64 = -1, token: Token }
+
+/// A state of the automaton: the nodes the match may be at.
+pub struct State {
+    hash: u64
+    context: u32 = 0
+    nodes: Vec<i64>
+    /// The nodes that take text.
+    eaters: Vec<i64>
+    /// The nodes before those the context rules out were dropped, when `narrowed`.
+    entrance: Vec<i64>
+    narrowed: bool = false
+    inveclosure: Vec<i64>
+    has_inveclosure: bool = false
+    /// The next state for each byte, twice where the next character's being a word's counts. Empty until needed.
+    table: Vec<i64>
+    by_word: bool = false
+    halt: bool = false
+    accept_mb: bool = false
+    has_backref: bool = false
+    has_constraint: bool = false
+}
+
+/// The compiled pattern, glibc's `re_dfa_t` and `regex_t`.
+pub struct Dfa {
+    nodes: Vec<Token>
+    nexts: Vec<i64>
+    origin: Vec<i64>
+    edests: Vec<Vec<i64>>
+    eclosures: Vec<Vec<i64>>
+    inveclosures: Vec<Vec<i64>>
+    sets: Vec<[u64; 4]>
+    charsets: Vec<CharSet>
+    states: Vec<State>
+    buckets: Vec<Vec<i64>>
+    trees: Vec<Tree>
+    init_state: i64 = -1
+    init_word: i64 = -1
+    init_nl: i64 = -1
+    init_begbuf: i64 = -1
+    init_node: i64 = 0
+    nbackref: i64 = 0
+    used_bkref: u64 = 0
+    completed_bkref: u64 = 0
+    plural: bool = false
+    has_mb_node: bool = false
+    utf8: bool
+    mb: bool
+    word_ops: bool = false
+    word_char: [u64; 4]
+    syntax: Syntax
+    nsub: i64 = 0
+    /// Which group each group is the same as, or empty.
+    subexp_map: Vec<i64>
+    fastmap: [bool; 256]
+    has_fastmap: bool = false
+    can_be_null: bool = false
+}
+
+priv const ASCII_BITS: [u64; 4] = [EVERY, EVERY, 0u64, 0u64]
+
+/// `re_compile_pattern`.
+priv fn compile_dfa(pat: [u8], syntax: Syntax) -> Dfa fails { BadPattern } {
+    let size: u64 = 1
+    while size <= pat.len { size *= 2 }
+    let d: Dfa = Dfa {
+        nodes: [], nexts: [], origin: [], edests: [], eclosures: [], inveclosures: [], sets: [], charsets: [],
+        states: [], buckets: Vec.filled(size, Vec.new<i64>()), trees: [], utf8: syntax.utf8, mb: syntax.utf8,
+        word_char: [0u64; 4], syntax, subexp_map: [], fastmap: [false; 256],
+    }
+    let p: Input = Input.new(pat.len.to_i64(), syntax.icase, syntax.utf8)
+    if pat.len > 0 { p.resize(p.len + 1) }
+    if syntax.icase && syntax.utf8 {
+        loop {
+            p.build(pat)
+            if p.valid_raw_len >= p.raw_len || p.bufs_len > p.valid_len + MB_MAX { break }
+            p.resize(p.bufs_len * 2)
+        }
+    } else { p.build(pat) }
+    let t: Token = Token {}
+    fetch(mut t, mut p, pat, syntax, true)
+    let tree: i64 = parse_reg_exp(mut d, mut p, pat, mut t, 0)?
+    let end: i64 = d.new_tree(-1, -1, Token { kind: END_OF_RE })
+    let root: i64 = if tree >= 0 { d.new_tree(tree, end, Token { kind: CONCAT }) } else { end }
+    d.analyze(root)
+    if d.utf8 && !syntax.icase { d.optimize_utf8() }
+    d.first_states(d.trees[d.trees[root.to_u64()].first.to_u64()].node)
+    d.trees = []
+    d.origin = []
+    if !syntax.icase { d.build_fastmap() }
+    d
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Tokens
+// ---------------------------------------------------------------------------------------------------------
+
+priv fn fetch(mut t: Token, mut p: Input, pat: [u8], x: Syntax, caret: bool) { p.cur += peek(mut t, mut p, pat, x, caret) }
+
+/// `peek_token`, outside of brackets. `caret` makes a `^` here an anchor.
+priv fn peek(mut t: Token, mut p: Input, pat: [u8], x: Syntax, caret: bool) -> i64 {
+    if p.stop <= p.cur {
+        t.kind = END_OF_RE
+        return 0
+    }
+    let c: u8 = p.at(pat, p.cur)
+    t.c = c
+    t.word_char = false
+    if p.mb && !p.first_byte(p.cur) {
+        t.kind = CHARACTER
+        return 1
+    }
+    if c == '\\' {
+        if p.cur + 1 >= p.len {
+            t.kind = BACK_SLASH
+            return 1
+        }
+        let e: u8 = p.peek_case(pat, 1)
+        t.c = e
+        t.kind = CHARACTER
+        t.word_char = if p.mb { is_word_char(p.char_at(pat, p.cur + 1)) } else { is_word_byte(e) }
+        let gnu: bool = !x.no_gnu_ops
+        if e == '|' { if !x.limited_ops && !x.extended { t.kind = OP_ALT } }
+        else if e >= '1' && e <= '9' {
+            t.kind = OP_BACK_REF
+            t.idx = (e - '1').to_i64()
+        }
+        else if gnu && e == '<' { t.kind = ANCHOR; t.idx = WORD_FIRST.to_i64() }
+        else if gnu && e == '>' { t.kind = ANCHOR; t.idx = WORD_LAST.to_i64() }
+        else if gnu && e == 'b' { t.kind = ANCHOR; t.idx = WORD_DELIM.to_i64() }
+        else if gnu && e == 'B' { t.kind = ANCHOR; t.idx = NOT_WORD_DELIM.to_i64() }
+        else if gnu && e == 'w' { t.kind = OP_WORD }
+        else if gnu && e == 'W' { t.kind = OP_NOTWORD }
+        else if gnu && e == 's' { t.kind = OP_SPACE }
+        else if gnu && e == 'S' { t.kind = OP_NOTSPACE }
+        else if gnu && e == 96u8 { t.kind = ANCHOR; t.idx = PREV_BEGBUF.to_i64() }
+        else if gnu && e == 39u8 { t.kind = ANCHOR; t.idx = NEXT_ENDBUF.to_i64() }
+        else if !x.extended {
+            if e == '(' { t.kind = OP_OPEN_SUBEXP }
+            else if e == ')' { t.kind = OP_CLOSE_SUBEXP }
+            else if e == '{' { t.kind = OP_OPEN_DUP_NUM }
+            else if e == '}' { t.kind = OP_CLOSE_DUP_NUM }
+            else if e == '+' && !x.limited_ops { t.kind = OP_DUP_PLUS }
+            else if e == '?' && !x.limited_ops { t.kind = OP_DUP_QUESTION }
+        }
+        return 2
+    }
+    t.kind = CHARACTER
+    t.word_char = if p.mb { is_word_char(p.char_at(pat, p.cur)) } else { is_word_byte(c) }
+    if c == '*' { t.kind = OP_DUP_ASTERISK }
+    else if c == '[' { t.kind = OP_OPEN_BRACKET }
+    else if c == '.' { t.kind = OP_PERIOD }
+    else if c == '^' {
+        if !x.extended && !caret && p.cur != 0 { return 1 }
+        t.kind = ANCHOR
+        t.idx = PREV_NEWLINE.to_i64()
+    } else if c == '$' {
+        if !x.extended && p.cur + 1 != p.len {
+            let next: Token = Token {}
+            p.cur += 1
+            let _ = peek(mut next, mut p, pat, x, caret)
+            p.cur -= 1
+            if next.kind != OP_ALT && next.kind != OP_CLOSE_SUBEXP { return 1 }
+        }
+        t.kind = ANCHOR
+        t.idx = NEXT_NEWLINE.to_i64()
+    } else if x.extended {
+        if c == '|' && !x.limited_ops { t.kind = OP_ALT }
+        else if c == '+' && !x.limited_ops { t.kind = OP_DUP_PLUS }
+        else if c == '?' && !x.limited_ops { t.kind = OP_DUP_QUESTION }
+        else if c == '{' { t.kind = OP_OPEN_DUP_NUM }
+        else if c == '}' { t.kind = OP_CLOSE_DUP_NUM }
+        else if c == '(' { t.kind = OP_OPEN_SUBEXP }
+        else if c == ')' { t.kind = OP_CLOSE_SUBEXP }
+    }
+    1
+}
+
+/// `peek_token_bracket`.
+priv fn peek_bracket(mut t: Token, p: Input, pat: [u8]) -> i64 {
+    if p.stop <= p.cur {
+        t.kind = END_OF_RE
+        return 0
+    }
+    let c: u8 = p.at(pat, p.cur)
+    t.c = c
+    if p.mb && !p.first_byte(p.cur) {
+        t.kind = CHARACTER
+        return 1
+    }
+    if c == '[' {
+        let e: u8 = if p.cur + 1 < p.len { p.at(pat, p.cur + 1) } else { 0u8 }
+        if e == '.' || e == '=' || e == ':' {
+            t.c = e
+            t.kind = if e == '.' { OP_OPEN_COLL_ELEM } else if e == '=' { OP_OPEN_EQUIV_CLASS } else { OP_OPEN_CHAR_CLASS }
+            return 2
+        }
+        t.kind = CHARACTER
+        return 1
+    }
+    t.kind = if c == '-' { OP_CHARSET_RANGE } else if c == ']' { OP_CLOSE_BRACKET } else if c == '^' { OP_NON_MATCH_LIST } else { CHARACTER }
+    1
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The tree
+// ---------------------------------------------------------------------------------------------------------
+
+pub fn Dfa.new_tree(mut d: Dfa, left: i64, right: i64, token: Token) -> i64 {
+    let at: i64 = d.trees.len().to_i64()
+    let t: Token = token
+    t.duplicated = false
+    t.opt_subexp = false
+    d.trees.push(Tree { left, right, token: t })
+    if left >= 0 { d.trees[left.to_u64()].up = at }
+    if right >= 0 { d.trees[right.to_u64()].up = at }
+    at
+}
+
+priv fn parse_reg_exp(mut d: Dfa, mut p: Input, pat: [u8], mut t: Token, nest: i64) -> i64 fails { BadPattern } {
+    let before: u64 = d.completed_bkref
+    let tree: i64 = parse_branch(mut d, mut p, pat, mut t, nest)?
+    while t.kind == OP_ALT {
+        fetch(mut t, mut p, pat, d.syntax, true)
+        let branch: i64 = -1
+        if t.kind != OP_ALT && t.kind != END_OF_RE && (nest == 0 || t.kind != OP_CLOSE_SUBEXP) {
+            let so_far: u64 = d.completed_bkref
+            d.completed_bkref = before
+            branch = parse_branch(mut d, mut p, pat, mut t, nest)?
+            d.completed_bkref |= so_far
+        }
+        tree = d.new_tree(tree, branch, Token { kind: OP_ALT })
+    }
+    tree
+}
+
+priv fn parse_branch(mut d: Dfa, mut p: Input, pat: [u8], mut t: Token, nest: i64) -> i64 fails { BadPattern } {
+    let tree: i64 = parse_expression(mut d, mut p, pat, mut t, nest)?
+    while t.kind != OP_ALT && t.kind != END_OF_RE && (nest == 0 || t.kind != OP_CLOSE_SUBEXP) {
+        let more: i64 = parse_expression(mut d, mut p, pat, mut t, nest)?
+        if tree >= 0 && more >= 0 { tree = d.new_tree(tree, more, Token { kind: CONCAT }) }
+        else if tree < 0 { tree = more }
+    }
+    tree
+}
+
+priv fn is_repeat(kind: u8) -> bool { kind == OP_DUP_ASTERISK || kind == OP_DUP_PLUS || kind == OP_DUP_QUESTION || kind == OP_OPEN_DUP_NUM }
+
+priv fn parse_expression(mut d: Dfa, mut p: Input, pat: [u8], mut t: Token, nest: i64) -> i64 fails { BadPattern } {
+    let x: Syntax = d.syntax
+    let tree: i64 = -1
+    let kind: u8 = t.kind
+    if kind == OP_OPEN_SUBEXP { tree = parse_group(mut d, mut p, pat, mut t, nest + 1)? }
+    else if kind == OP_OPEN_BRACKET { tree = parse_bracket(mut d, mut p, pat, mut t)? }
+    else if kind == OP_BACK_REF {
+        if (d.completed_bkref & (1u64 << t.idx.to_u64())) == 0 { fail BadPattern { why: BAD_BACKREF } }
+        d.used_bkref |= 1u64 << t.idx.to_u64()
+        tree = d.new_tree(-1, -1, t)
+        d.nbackref += 1
+        d.has_mb_node = true
+    } else if kind == ANCHOR {
+        let what: u32 = t.idx.to_u32()
+        if (what & (WORD_DELIM | NOT_WORD_DELIM | WORD_FIRST | WORD_LAST)) != 0 && !d.word_ops {
+            d.word_ops = true
+            for c in 0u64..128u64 { if is_word_byte(c.to_u8()) { set_bit(mut d.word_char, c.to_u8()) } }
+        }
+        if what == WORD_DELIM || what == NOT_WORD_DELIM {
+            t.idx = (if what == WORD_DELIM { WORD_FIRST } else { INSIDE_WORD }).to_i64()
+            let a: i64 = d.new_tree(-1, -1, t)
+            t.idx = (if what == WORD_DELIM { WORD_LAST } else { INSIDE_NOTWORD }).to_i64()
+            let b: i64 = d.new_tree(-1, -1, t)
+            tree = d.new_tree(a, b, Token { kind: OP_ALT })
+        } else { tree = d.new_tree(-1, -1, t) }
+        // No repeat can follow.
+        fetch(mut t, mut p, pat, x, false)
+        return tree
+    } else if kind == OP_PERIOD {
+        tree = d.new_tree(-1, -1, t)
+        if d.mb { d.has_mb_node = true }
+    } else if kind == OP_WORD || kind == OP_NOTWORD { tree = d.class_tree(ALNUM, true, kind == OP_NOTWORD) }
+    else if kind == OP_SPACE || kind == OP_NOTSPACE { tree = d.class_tree(SPACE, false, kind == OP_NOTSPACE) }
+    else if kind == OP_ALT || kind == END_OF_RE { return -1 }
+    else if kind == BACK_SLASH { fail BadPattern { why: BAD_ESCAPE } }
+    else {
+        if is_repeat(kind) {
+            if x.extended || kind == OP_OPEN_DUP_NUM { fail BadPattern { why: BAD_REPEAT } }
+        } else if kind == OP_CLOSE_SUBEXP && !x.lone_paren { fail BadPattern { why: LONE_CLOSE } }
+        // Any of these is a character here.
+        t.kind = CHARACTER
+        tree = d.new_tree(-1, -1, t)
+        if d.mb && kind == CHARACTER {
+            while p.stop > p.cur && !p.first_byte(p.cur) {
+                fetch(mut t, mut p, pat, x, false)
+                let more: i64 = d.new_tree(-1, -1, t)
+                tree = d.new_tree(tree, more, Token { kind: CONCAT })
+            }
+        }
+    }
+    fetch(mut t, mut p, pat, x, false)
+    while is_repeat(t.kind) {
+        tree = parse_repeat(mut d, tree, mut p, pat, mut t)?
+        // A basic pattern has no repeat of a repeat.
+        if !x.extended && (t.kind == OP_DUP_ASTERISK || t.kind == OP_OPEN_DUP_NUM) { fail BadPattern { why: BAD_REPEAT } }
+    }
+    tree
+}
+
+priv fn parse_group(mut d: Dfa, mut p: Input, pat: [u8], mut t: Token, nest: i64) -> i64 fails { BadPattern } {
+    let number: i64 = d.nsub
+    d.nsub += 1
+    fetch(mut t, mut p, pat, d.syntax, true)
+    let tree: i64 = -1
+    if t.kind != OP_CLOSE_SUBEXP {
+        tree = parse_reg_exp(mut d, mut p, pat, mut t, nest)?
+        if t.kind != OP_CLOSE_SUBEXP { fail BadPattern { why: BAD_PAREN } }
+    }
+    if number <= 8 { d.completed_bkref |= 1u64 << number.to_u64() }
+    d.new_tree(tree, -1, Token { kind: SUBEXP, idx: number })
+}
+
+/// `fetch_number`: -1 for nothing, -2 for something else.
+priv fn fetch_number(mut p: Input, pat: [u8], mut t: Token, x: Syntax) -> i64 {
+    let n: i64 = -1
+    loop {
+        fetch(mut t, mut p, pat, x, false)
+        if t.kind == END_OF_RE { return -2 }
+        if t.kind == OP_CLOSE_DUP_NUM || t.c == ',' { break }
+        n = if t.kind != CHARACTER || t.c < '0' || t.c > '9' || n == -2 { -2i64 }
+            else if n == -1 { (t.c - '0').to_i64() }
+            else { std.num.min(32768i64, n * 10 + (t.c - '0').to_i64()) }
+    }
+    n
+}
+
+priv fn parse_repeat(mut d: Dfa, elem0: i64, mut p: Input, pat: [u8], mut t: Token) -> i64 fails { BadPattern } {
+    let x: Syntax = d.syntax
+    let elem: i64 = elem0
+    let from: i64 = 0
+    let to: i64 = -1
+    if t.kind == OP_OPEN_DUP_NUM {
+        to = 0
+        from = fetch_number(mut p, pat, mut t, x)
+        if from == -1 {
+            if t.kind == CHARACTER && t.c == ',' { from = 0 } else { fail BadPattern { why: BAD_CONTENT } }
+        }
+        if from != -2 {
+            to = if t.kind == OP_CLOSE_DUP_NUM { from } else if t.kind == CHARACTER && t.c == ',' { fetch_number(mut p, pat, mut t, x) } else { -2i64 }
+        }
+        if from == -2 || to == -2 { fail BadPattern { why: if t.kind == END_OF_RE { BAD_BRACE } else { BAD_CONTENT } } }
+        if (to != -1 && from > to) || t.kind != OP_CLOSE_DUP_NUM { fail BadPattern { why: BAD_CONTENT } }
+        if (if to == -1 { from } else { to }) > 32767 { fail BadPattern { why: TOO_BIG } }
+    } else {
+        if t.kind == OP_DUP_PLUS { from = 1 }
+        if t.kind == OP_DUP_QUESTION { to = 1 }
+    }
+    fetch(mut t, mut p, pat, x, false)
+    if elem < 0 || (from == 0 && to == 0) { return -1 }
+    let old: i64 = -1
+    if from > 0 {
+        let tree: i64 = elem
+        for _i in 2i64..from + 1 {
+            elem = d.copy_tree(elem)
+            tree = d.new_tree(tree, elem, Token { kind: CONCAT })
+        }
+        if from == to { return tree }
+        elem = d.copy_tree(elem)
+        old = tree
+    }
+    if d.trees[elem.to_u64()].token.kind == SUBEXP {
+        let number: i64 = d.trees[elem.to_u64()].token.idx
+        for n in d.postorder(elem) {
+            let k: Token = d.trees[n.to_u64()].token
+            if k.kind == SUBEXP && k.idx == number { d.trees[n.to_u64()].token.opt_subexp = true }
+        }
+    }
+    let tree: i64 = d.new_tree(elem, -1, Token { kind: if to == -1 { OP_DUP_ASTERISK } else { OP_ALT } })
+    for _i in from + 2..to + 1 {
+        elem = d.copy_tree(elem)
+        tree = d.new_tree(tree, elem, Token { kind: CONCAT })
+        tree = d.new_tree(tree, -1, Token { kind: OP_ALT })
+    }
+    if old >= 0 { tree = d.new_tree(old, tree, Token { kind: CONCAT }) }
+    tree
+}
+
+/// `duplicate_tree`.
+pub fn Dfa.copy_tree(mut d: Dfa, root: i64) -> i64 {
+    // The place to copy, its copy's parent, and whether it goes on its right.
+    let todo: Vec<(i64, i64, bool)> = [(root, -1i64, false)]
+    let top: i64 = -1
+    while todo.try_pop() is .Some(job) {
+        let (from, up, right): (i64, i64, bool) = job
+        let src: Tree = d.trees[from.to_u64()]
+        let at: i64 = d.new_tree(-1, -1, src.token)
+        d.trees[at.to_u64()].token.duplicated = true
+        d.trees[at.to_u64()].up = up
+        if up < 0 { top = at } else if right { d.trees[up.to_u64()].right = at } else { d.trees[up.to_u64()].left = at }
+        if src.right >= 0 { todo.push((src.right, at, true)) }
+        if src.left >= 0 { todo.push((src.left, at, false)) }
+    }
+    top
+}
+
+/// The nodes under `root`, children first.
+pub fn Dfa.postorder(d: Dfa, root: i64) -> Vec<i64> {
+    // A walk that takes the right side first, turned around.
+    let out: Vec<i64> = []
+    let todo: Vec<i64> = [root]
+    while todo.try_pop() is .Some(n) {
+        out.push(n)
+        let t: Tree = d.trees[n.to_u64()]
+        if t.left >= 0 { todo.push(t.left) }
+        if t.right >= 0 { todo.push(t.right) }
+    }
+    out.reverse()
+    out
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Brackets
+// ---------------------------------------------------------------------------------------------------------
+
+/// The tree of `\w`, `\s` and their opposites.
+pub fn Dfa.class_tree(mut d: Dfa, class: u8, underscore: bool, inverted: bool) -> i64 {
+    let set: [u64; 4] = [0u64; 4]
+    for c in 0u64..128u64 { if byte_in_class(c.to_u8(), class) { set_bit(mut set, c.to_u8()) } }
+    if underscore { set_bit(mut set, '_') }
+    if inverted { for k in 0u64..4u64 { set[k] ^= EVERY } }
+    if d.mb { for k in 0u64..4u64 { set[k] &= ASCII_BITS[k] } }
+    d.sets.push(set)
+    let tree: i64 = d.new_tree(-1, -1, Token { kind: SIMPLE_BRACKET, idx: d.sets.len().to_i64() - 1 })
+    if !d.mb { return tree }
+    // glibc's own list for these has the class but not `_`, which is no wide character anyway.
+    d.charsets.push(CharSet { chars: [], ranges: [], classes: [class], non_match: inverted })
+    d.has_mb_node = true
+    let wide: i64 = d.new_tree(-1, -1, Token { kind: COMPLEX_BRACKET, idx: d.charsets.len().to_i64() - 1 })
+    d.new_tree(tree, wide, Token { kind: OP_ALT })
+}
+
+@derive(Copy, Eq)
+priv enum ElemKind { Byte, Wide, Equiv, Coll, Class }
+
+pub struct Elem { kind: ElemKind = .Byte, c: u8 = 0, wc: u32 = 0, name: std.bytes.Bytes }
+
+priv fn parse_elem(mut p: Input, pat: [u8], t: Token, len: i64, hyphen: bool) -> Elem fails { BadPattern } {
+    let e: Elem = Elem { name: std.bytes.Bytes.new() }
+    let size: i64 = p.char_size(p.cur)
+    if size > 1 {
+        e.kind = .Wide
+        e.wc = p.char_at(pat, p.cur)
+        p.cur += size
+        return e
+    }
+    p.cur += len
+    if t.kind == OP_OPEN_COLL_ELEM || t.kind == OP_OPEN_CHAR_CLASS || t.kind == OP_OPEN_EQUIV_CLASS {
+        if p.stop <= p.cur { fail BadPattern { why: BAD_BRACKET } }
+        let i: i64 = 0
+        loop {
+            if i >= 32 { fail BadPattern { why: BAD_BRACKET } }
+            let c: u8 = 0
+            if t.kind == OP_OPEN_CHAR_CLASS { c = p.fetch_case(pat) } else { c = p.at(pat, p.cur); p.cur += 1 }
+            if p.stop <= p.cur { fail BadPattern { why: BAD_BRACKET } }
+            if c == t.c && p.at(pat, p.cur) == ']' { break }
+            e.name.push_byte(c)
+            i += 1
+        }
+        p.cur += 1
+        let nul: u64 = std.bytes.find_byte(e.name.view_of(), 0u64, e.name.len(), 0u8)
+        e.name.truncate(nul)
+        e.kind = if t.kind == OP_OPEN_COLL_ELEM { .Coll } else if t.kind == OP_OPEN_EQUIV_CLASS { .Equiv } else { .Class }
+        return e
+    }
+    if t.kind == OP_CHARSET_RANGE && !hyphen {
+        let after: Token = Token {}
+        let _ = peek_bracket(mut after, p, pat)
+        if after.kind != OP_CLOSE_BRACKET { fail BadPattern { why: BAD_RANGE } }
+    }
+    e.c = t.c
+    e
+}
+
+/// The place of a range's end. Both locales order characters by number, but glibc knows it for single bytes only.
+priv fn collation_of(e: Elem) -> u32 fails { BadPattern } {
+    if e.kind is .Equiv | .Class { fail BadPattern { why: BAD_RANGE } }
+    if e.kind is .Byte { return e.c.to_u32() }
+    if e.kind is .Coll && e.name.len() == 1 { return e.name.byte(0u64).to_u32() }
+    fail BadPattern { why: BAD_COLLATE }
+}
+
+/// `parse_bracket_exp`, from after the `[`.
+priv fn parse_bracket(mut d: Dfa, mut p: Input, pat: [u8], mut t: Token) -> i64 fails { BadPattern } {
+    let set: [u64; 4] = [0u64; 4]
+    let wide: CharSet = CharSet { chars: [], ranges: [], classes: [] }
+    let len: i64 = peek_bracket(mut t, p, pat)
+    if t.kind == END_OF_RE { fail BadPattern { why: BAD_PATTERN } }
+    if t.kind == OP_NON_MATCH_LIST {
+        wide.non_match = true
+        if d.syntax.multiline { set_bit(mut set, '\n') }
+        p.cur += len
+        len = peek_bracket(mut t, p, pat)
+        if t.kind == END_OF_RE { fail BadPattern { why: BAD_PATTERN } }
+    }
+    if t.kind == OP_CLOSE_BRACKET { t.kind = CHARACTER }
+    let first: bool = true
+    loop {
+        let a: Elem = parse_elem(mut p, pat, t, len, first)?
+        first = false
+        len = peek_bracket(mut t, p, pat)
+        let range: bool = false
+        let t2: Token = Token {}
+        let len2: i64 = 0
+        if !(a.kind is .Class | .Equiv) {
+            if t.kind == END_OF_RE { fail BadPattern { why: BAD_BRACKET } }
+            if t.kind == OP_CHARSET_RANGE {
+                p.cur += len
+                len2 = peek_bracket(mut t2, p, pat)
+                if t2.kind == END_OF_RE { fail BadPattern { why: BAD_BRACKET } }
+                if t2.kind == OP_CLOSE_BRACKET {
+                    p.cur -= len
+                    t.kind = CHARACTER
+                } else { range = true }
+            }
+        }
+        if range {
+            let b: Elem = parse_elem(mut p, pat, t2, len2, true)?
+            len = peek_bracket(mut t, p, pat)
+            // Both kinds are refused before either is looked up.
+            if a.kind is .Equiv | .Class { fail BadPattern { why: BAD_RANGE } }
+            if b.kind is .Equiv | .Class { fail BadPattern { why: BAD_RANGE } }
+            let lo: u32 = collation_of(a)?
+            let hi: u32 = collation_of(b)?
+            if lo > hi { fail BadPattern { why: BAD_RANGE } }
+            if d.mb { wide.ranges.push(lo); wide.ranges.push(hi) }
+            for c in lo.to_u64()..hi.to_u64() + 1 { set_bit(mut set, c.to_u8()) }
+        } else {
+            match a.kind {
+                .Byte => set_bit(mut set, a.c),
+                .Wide => wide.chars.push(a.wc),
+                .Equiv | .Coll => {
+                    if a.name.len() != 1 { fail BadPattern { why: BAD_COLLATE } }
+                    set_bit(mut set, a.name.byte(0u64))
+                },
+                .Class => {
+                    let .Some(named) = class_named(a.name.view_of()) else { fail BadPattern { why: BAD_CLASS } }
+                    let class: u8 = if d.syntax.icase && (named == UPPER || named == LOWER) { ALPHA } else { named }
+                    wide.classes.push(class)
+                    for c in 0u64..128u64 { if byte_in_class(c.to_u8(), class) { set_bit(mut set, c.to_u8()) } }
+                },
+            }
+        }
+        if t.kind == END_OF_RE { fail BadPattern { why: BAD_BRACKET } }
+        if t.kind == OP_CLOSE_BRACKET { break }
+    }
+    p.cur += len
+    if wide.non_match { for k in 0u64..4u64 { set[k] ^= EVERY } }
+    if d.mb { for k in 0u64..4u64 { set[k] &= ASCII_BITS[k] } }
+    let complex: bool = wide.chars.len() > 0 || wide.ranges.len() > 0 || (d.mb && (wide.classes.len() > 0 || wide.non_match))
+    let wide_tree: i64 = -1
+    if complex {
+        d.has_mb_node = true
+        d.charsets.push(move wide)
+        wide_tree = d.new_tree(-1, -1, Token { kind: COMPLEX_BRACKET, idx: d.charsets.len().to_i64() - 1 })
+        if no_bits(set) { return wide_tree }
+    }
+    d.sets.push(set)
+    let tree: i64 = d.new_tree(-1, -1, Token { kind: SIMPLE_BRACKET, idx: d.sets.len().to_i64() - 1 })
+    if complex { d.new_tree(tree, wide_tree, Token { kind: OP_ALT }) } else { tree }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// From the tree to nodes
+// ---------------------------------------------------------------------------------------------------------
+
+pub fn Dfa.add_node(mut d: Dfa, token: Token) -> i64 {
+    let t: Token = token
+    t.constraint = 0
+    t.accept_mb = (t.kind == OP_PERIOD && d.mb) || t.kind == COMPLEX_BRACKET
+    d.nodes.push(t)
+    d.nexts.push(-1)
+    d.origin.push(-1)
+    d.edests.push([])
+    d.eclosures.push([])
+    d.nodes.len().to_i64() - 1
+}
+
+pub fn Dfa.analyze(mut d: Dfa, root: i64) {
+    // A group that is all there is in another holds the same text.
+    let map: Vec<i64> = []
+    for i in 0i64..d.nsub { map.push(i) }
+    if d.nsub > 0 {
+        let todo: Vec<i64> = [root]
+        while todo.try_pop() is .Some(n) {
+            let i: u64 = n.to_u64()
+            let k: Token = d.trees[i].token
+            if k.kind == OP_BACK_REF {
+                let to: i64 = map[k.idx.to_u64()]
+                d.trees[i].token.idx = to
+                d.used_bkref |= 1u64 << to.to_u64()
+            } else if k.kind == SUBEXP && d.trees[i].left >= 0 && d.trees[d.trees[i].left.to_u64()].token.kind == SUBEXP {
+                let inner: Tree = d.trees[d.trees[i].left.to_u64()]
+                let other: i64 = inner.token.idx
+                d.trees[i].left = inner.left
+                if inner.left >= 0 { d.trees[inner.left.to_u64()].up = n }
+                map[other.to_u64()] = map[k.idx.to_u64()]
+                if other < 64 { d.used_bkref &= EVERY ^ (1u64 << other.to_u64()) }
+            }
+            if d.trees[i].right >= 0 { todo.push(d.trees[i].right) }
+            if d.trees[i].left >= 0 { todo.push(d.trees[i].left) }
+        }
+        for i in 0u64..map.len() { if map[i] != i.to_i64() { d.subexp_map = map.clone(); break } }
+    }
+    for n in d.postorder(root) {
+        let i: u64 = n.to_u64()
+        let l: i64 = d.trees[i].left
+        if l >= 0 && d.trees[l.to_u64()].token.kind == SUBEXP {
+            let to: i64 = d.lower(l)
+            d.trees[i].left = to
+            if to >= 0 { d.trees[to.to_u64()].up = n }
+        }
+        let r: i64 = d.trees[i].right
+        if r >= 0 && d.trees[r.to_u64()].token.kind == SUBEXP {
+            let to: i64 = d.lower(r)
+            d.trees[i].right = to
+            if to >= 0 { d.trees[to.to_u64()].up = n }
+        }
+    }
+    let order: Vec<i64> = d.postorder(root)
+    for n in order {
+        let i: u64 = n.to_u64()
+        let k: Token = d.trees[i].token
+        if k.kind == CONCAT {
+            let left: Tree = d.trees[d.trees[i].left.to_u64()]
+            d.trees[i].first = left.first
+            d.trees[i].node = left.node
+        } else {
+            let at: i64 = d.add_node(k)
+            d.trees[i].first = n
+            d.trees[i].node = at
+            if k.kind == ANCHOR { d.nodes[at.to_u64()].constraint = k.idx.to_u32() }
+        }
+    }
+    // Parents come before their children when the order is turned around.
+    let k: u64 = order.len()
+    while k > 0 {
+        k -= 1
+        let n: i64 = order[k]
+        let t: Tree = d.trees[n.to_u64()]
+        if t.token.kind == OP_DUP_ASTERISK { d.trees[t.left.to_u64()].next = n }
+        else if t.token.kind == CONCAT {
+            d.trees[t.left.to_u64()].next = d.trees[t.right.to_u64()].first
+            d.trees[t.right.to_u64()].next = t.next
+        } else {
+            if t.left >= 0 { d.trees[t.left.to_u64()].next = t.next }
+            if t.right >= 0 { d.trees[t.right.to_u64()].next = t.next }
+        }
+    }
+    for n in order {
+        let t: Tree = d.trees[n.to_u64()]
+        let at: u64 = t.node.to_u64()
+        let kind: u8 = t.token.kind
+        if kind == CONCAT || kind == END_OF_RE { continue }
+        let next: i64 = d.trees[t.next.to_u64()].node
+        if kind == OP_DUP_ASTERISK || kind == OP_ALT {
+            d.plural = true
+            let l: i64 = if t.left >= 0 { d.trees[d.trees[t.left.to_u64()].first.to_u64()].node } else { next }
+            let r: i64 = if t.right >= 0 { d.trees[d.trees[t.right.to_u64()].first.to_u64()].node } else { next }
+            d.edests[at] = if l == r { [l] } else if l < r { [l, r] } else { [r, l] }
+        } else if kind == ANCHOR || kind == OP_OPEN_SUBEXP || kind == OP_CLOSE_SUBEXP { d.edests[at] = [next] }
+        else {
+            d.nexts[at] = next
+            if kind == OP_BACK_REF { d.edests[at] = [next] }
+        }
+    }
+    d.close_all()
+    if (!d.syntax.no_sub && d.nsub > 0 && d.plural) || d.nbackref > 0 {
+        for _i in 0u64..d.nodes.len() { d.inveclosures.push([]) }
+        for from in 0u64..d.nodes.len() {
+            for k in 0u64..d.eclosures[from].len() {
+                let to: i64 = d.eclosures[from][k]
+                d.inveclosures[to.to_u64()].push(from.to_i64())
+            }
+        }
+    }
+}
+
+/// `lower_subexp`: a group becomes its opening, what is in it, and its closing.
+pub fn Dfa.lower(mut d: Dfa, n: i64) -> i64 {
+    let t: Tree = d.trees[n.to_u64()]
+    if d.syntax.no_sub && t.left >= 0 && (t.token.idx >= 64 || (d.used_bkref & (1u64 << t.token.idx.to_u64())) == 0) { return t.left }
+    let open: i64 = d.new_tree(-1, -1, Token { kind: OP_OPEN_SUBEXP, idx: t.token.idx })
+    let close: i64 = d.new_tree(-1, -1, Token { kind: OP_CLOSE_SUBEXP, idx: t.token.idx })
+    let rest: i64 = if t.left >= 0 { d.new_tree(t.left, close, Token { kind: CONCAT }) } else { close }
+    let tree: i64 = d.new_tree(open, rest, Token { kind: CONCAT })
+    d.trees[open.to_u64()].token.opt_subexp = t.token.opt_subexp
+    d.trees[close.to_u64()].token.opt_subexp = t.token.opt_subexp
+    tree
+}
+
+pub fn Dfa.copy_node(mut d: Dfa, from: i64, constraint: u32) -> i64 {
+    let old: Token = d.nodes[from.to_u64()]
+    let at: i64 = d.add_node(old)
+    d.nodes[at.to_u64()].constraint = constraint | old.constraint
+    d.nodes[at.to_u64()].duplicated = true
+    d.origin[at.to_u64()] = from
+    at
+}
+
+/// `duplicate_node_closure`: what an anchor asks for goes on to everything it leads to without text.
+pub fn Dfa.copy_closure(mut d: Dfa, from: i64, to: i64, root: i64, constraint: u32) {
+    let old: i64 = from
+    let new: i64 = to
+    let must: u32 = constraint
+    loop {
+        let o: u64 = old.to_u64()
+        let n: u64 = new.to_u64()
+        let old_next: i64 = -1
+        let new_next: i64 = -1
+        if d.nodes[o].kind == OP_BACK_REF {
+            old_next = d.nexts[o]
+            d.edests[n] = []
+            new_next = d.copy_node(old_next, must)
+            d.nexts[n] = d.nexts[o]
+            d.edests[n] = [new_next]
+        } else if d.edests[o].len() == 0 {
+            d.nexts[n] = d.nexts[o]
+            break
+        } else if d.edests[o].len() == 1 {
+            old_next = d.edests[o][0]
+            d.edests[n] = []
+            if old == root && new != old {
+                d.edests[n] = [old_next]
+                break
+            }
+            must |= d.nodes[o].constraint
+            new_next = d.copy_node(old_next, must)
+            d.edests[n] = [new_next]
+        } else {
+            let a: i64 = d.edests[o][0]
+            let b: i64 = d.edests[o][1]
+            d.edests[n] = []
+            let twin: i64 = d.find_copy(a, must)
+            if twin == -1 {
+                twin = d.copy_node(a, must)
+                insert_node(mut d.edests[n], twin)
+                d.copy_closure(a, twin, root, must)
+            } else { insert_node(mut d.edests[n], twin) }
+            old_next = b
+            new_next = d.copy_node(b, must)
+            insert_node(mut d.edests[n], new_next)
+        }
+        old = old_next
+        new = new_next
+    }
+}
+
+pub fn Dfa.find_copy(d: Dfa, from: i64, constraint: u32) -> i64 {
+    let i: u64 = d.nodes.len() - 1
+    while i > 0 && d.nodes[i].duplicated {
+        if d.origin[i] == from && d.nodes[i].constraint == constraint { return i.to_i64() }
+        i -= 1
+    }
+    -1
+}
+
+/// `calc_eclosure`: for each node, all that can be reached from it without text.
+pub fn Dfa.close_all(mut d: Dfa) {
+    let busy: Vec<bool> = []
+    let again: bool = false
+    let i: u64 = 0
+    loop {
+        if i == d.nodes.len() {
+            if !again { break }
+            again = false
+            i = 0
+        }
+        if d.eclosures[i].len() == 0 {
+            let _ = d.close_node(mut busy, i.to_i64(), true)
+            if d.eclosures[i].len() == 0 { again = true }
+        }
+        i += 1
+    }
+}
+
+pub fn Dfa.close_node(mut d: Dfa, mut busy: Vec<bool>, node: i64, root: bool) -> Vec<i64> {
+    let n: u64 = node.to_u64()
+    let out: Vec<i64> = [node]
+    while busy.len() <= n { busy.push(false) }
+    busy[n] = true
+    let part: bool = false
+    if d.nodes[n].constraint != 0 && d.edests[n].len() > 0 && !d.nodes[d.edests[n][0].to_u64()].duplicated {
+        d.copy_closure(node, node, node, d.nodes[n].constraint)
+    }
+    if is_epsilon(d.nodes[n].kind) {
+        for k in 0u64..d.edests[n].len() {
+            let to: u64 = d.edests[n][k].to_u64()
+            if to < busy.len() && busy[to] {
+                part = true
+                continue
+            }
+            if d.eclosures[to].len() == 0 {
+                let more: Vec<i64> = d.close_node(mut busy, to.to_i64(), false)
+                merge_nodes(mut out, more)
+                if d.eclosures[to].len() == 0 { part = true }
+            } else { merge_nodes(mut out, d.eclosures[to]) }
+        }
+    }
+    busy[n] = false
+    if !part || root { d.eclosures[n] = out.clone() }
+    out
+}
+
+/// `optimize_utf8`: a pattern without edges of words and without sets past ASCII can go by bytes.
+pub fn Dfa.optimize_utf8(mut d: Dfa) {
+    let wide: bool = false
+    let period: bool = false
+    for t in d.nodes {
+        if t.kind == CHARACTER { if t.c >= 128 { wide = true } }
+        else if t.kind == ANCHOR {
+            let what: u32 = t.idx.to_u32()
+            if !(what == PREV_NEWLINE || what == NEXT_NEWLINE || what == PREV_BEGBUF || what == NEXT_ENDBUF) { return }
+        } else if t.kind == OP_PERIOD { period = true }
+        else if t.kind == COMPLEX_BRACKET { return }
+        else if t.kind == SIMPLE_BRACKET {
+            let s: [u64; 4] = d.sets[t.idx.to_u64()]
+            if (s[2] | s[3]) != 0 { return }
+        }
+    }
+    if wide || period { for i in 0u64..d.nodes.len() { if d.nodes[i].kind == OP_PERIOD { d.nodes[i].kind = OP_UTF8_PERIOD } } }
+    d.mb = false
+    d.utf8 = false
+    d.has_mb_node = d.nbackref > 0 || period
+}
+
+/// `create_initial_state`.
+pub fn Dfa.first_states(mut d: Dfa, first: i64) {
+    d.init_node = first
+    let start: Vec<i64> = d.eclosures[first.to_u64()].clone()
+    if d.nbackref > 0 {
+        let i: u64 = 0
+        while i < start.len() {
+            let n: u64 = start[i].to_u64()
+            i += 1
+            if d.nodes[n].kind != OP_BACK_REF { continue }
+            let closed: bool = false
+            for k in start {
+                let t: Token = d.nodes[k.to_u64()]
+                if t.kind == OP_CLOSE_SUBEXP && t.idx == d.nodes[n].idx { closed = true; break }
+            }
+            if !closed { continue }
+            let to: i64 = d.edests[n][0]
+            if !has_node(start, to) {
+                merge_nodes(mut start, d.eclosures[to.to_u64()])
+                // glibc goes on after the first then.
+                i = 1
+            }
+        }
+    }
+    d.init_state = d.state_in(start, 0u32)
+    if d.states[d.init_state.to_u64()].has_constraint {
+        d.init_word = d.state_in(start, CTX_WORD)
+        d.init_nl = d.state_in(start, CTX_NEWLINE)
+        d.init_begbuf = d.state_in(start, CTX_NEWLINE | CTX_BEGBUF)
+    } else {
+        d.init_word = d.init_state
+        d.init_nl = d.init_state
+        d.init_begbuf = d.init_state
+    }
+}
+
+/// `re_compile_fastmap`: the bytes a match can start with. Only made where case counts.
+pub fn Dfa.build_fastmap(mut d: Dfa) {
+    d.has_fastmap = true
+    let tried: [i64; 4] = [d.init_state, d.init_word, d.init_nl, d.init_begbuf]
+    for k in 0u64..4u64 {
+        if k > 0 && tried[k] == d.init_state { continue }
+        for j in 0u64..d.states[tried[k].to_u64()].nodes.len() {
+            let t: Token = d.nodes[d.states[tried[k].to_u64()].nodes[j].to_u64()]
+            if t.kind == CHARACTER { d.fastmap[t.c.to_u64()] = true }
+            else if t.kind == SIMPLE_BRACKET {
+                for c in 0u64..256u64 { if has_bit(d.sets[t.idx.to_u64()], c.to_u8()) { d.fastmap[c] = true } }
+            } else if t.kind == COMPLEX_BRACKET {
+                let s: CharSet = d.charsets[t.idx.to_u64()]
+                if s.classes.len() > 0 || s.non_match || s.ranges.len() > 0 {
+                    for c in 0xc2u64..0xfeu64 { d.fastmap[c] = true }
+                } else {
+                    for wc in s.chars {
+                        let buf: [u8; 6] = [0u8; 6]
+                        if put_char(wc, mut buf) > 0 { d.fastmap[buf[0].to_u64()] = true }
+                    }
+                }
+            } else if t.kind == OP_PERIOD || t.kind == OP_UTF8_PERIOD || t.kind == END_OF_RE {
+                for c in 0u64..256u64 { d.fastmap[c] = true }
+                if t.kind == END_OF_RE { d.can_be_null = true }
+                break
+            }
+        }
+    }
+}

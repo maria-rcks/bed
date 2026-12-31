@@ -1,0 +1,186 @@
+/// Bytes and characters, as glibc's `mbrtowc` and `iswctype` see them in C and C.UTF-8.
+namespace gnuregex
+
+/// The twelve classes a bracket can name, in the order of [[class_named]].
+priv const NAMES: [str; 12] = ["alpha", "upper", "lower", "digit", "xdigit", "space", "punct", "alnum", "print", "graph", "cntrl", "blank"]
+
+pub const ALPHA: u8 = 0
+pub const UPPER: u8 = 1
+pub const LOWER: u8 = 2
+pub const DIGIT: u8 = 3
+pub const XDIGIT: u8 = 4
+pub const SPACE: u8 = 5
+pub const PUNCT: u8 = 6
+pub const ALNUM: u8 = 7
+pub const PRINT: u8 = 8
+pub const GRAPH: u8 = 9
+pub const CNTRL: u8 = 10
+pub const BLANK: u8 = 11
+
+/// No character: what stands in for the later bytes of one.
+pub const WEOF: u32 = 0xffffffff
+
+/// The part of a character that was read so far. glibc keeps it when the next byte doesn't fit.
+@derive(Copy, Eq)
+pub struct MbState { have: u8 = 0, all: u8 = 0, value: u32 = 0 }
+
+/// `mbrtowc`: the bytes taken from `s[from..from + n]`, 0 for a NUL, -1 for bytes that are no character,
+/// and -2 when the character isn't complete.
+pub fn next_char(s: [u8], from: u64, n: u64, mut st: MbState, mut wc: u32) -> i64 {
+    if n == 0 { return -2 }
+    let have: u8 = st.have
+    let all: u8 = st.all
+    let value: u32 = st.value
+    let i: u64 = 0
+    if have == 0 {
+        let c: u8 = s[from]
+        if c < 128 {
+            wc = c.to_u32()
+            return if c == 0 { 0i64 } else { 1i64 }
+        }
+        if c < 0xc2 || c > 0xfd { return -1 }
+        if c < 0xe0 { all = 2; value = (c & 0x1f).to_u32() }
+        else if c < 0xf0 { all = 3; value = (c & 0x0f).to_u32() }
+        else if c < 0xf8 { all = 4; value = (c & 0x07).to_u32() }
+        else if c < 0xfc { all = 5; value = (c & 0x03).to_u32() }
+        else { all = 6; value = (c & 0x01).to_u32() }
+        have = 1
+        i = 1
+    }
+    while i < n && have < all {
+        let c: u8 = s[from + i]
+        if (c & 0xc0) != 0x80 { return -1 }
+        value = (value << 6u32) | (c & 0x3f).to_u32()
+        have += 1
+        i += 1
+    }
+    if have < all {
+        st = MbState { have, all, value }
+        return -2
+    }
+    if (all > 2 && (value >> (5u32 * all.to_u32() - 4u32)) == 0) || (value >= 0xd800 && value < 0xe000) { return -1 }
+    wc = value
+    st = MbState {}
+    i.to_i64()
+}
+
+/// `wcrtomb`: writes `wc` to `out` and answers its length, or 0 when it is no character.
+pub fn put_char(wc: u32, mut out: [u8; 6]) -> u64 {
+    if wc < 0x80 { out[0] = wc.to_u8(); return 1 }
+    if wc < 0x800 {
+        out[0] = (0xc0u32 | (wc >> 6u32)).to_u8()
+        out[1] = (0x80u32 | (wc & 0x3f)).to_u8()
+        return 2
+    }
+    if wc < 0x10000 {
+        if wc >= 0xd800 && wc < 0xe000 { return 0 }
+        out[0] = (0xe0u32 | (wc >> 12u32)).to_u8()
+        out[1] = (0x80u32 | ((wc >> 6u32) & 0x3f)).to_u8()
+        out[2] = (0x80u32 | (wc & 0x3f)).to_u8()
+        return 3
+    }
+    if wc > 0x10ffff { return 0 }
+    out[0] = (0xf0u32 | (wc >> 18u32)).to_u8()
+    out[1] = (0x80u32 | ((wc >> 12u32) & 0x3f)).to_u8()
+    out[2] = (0x80u32 | ((wc >> 6u32) & 0x3f)).to_u8()
+    out[3] = (0x80u32 | (wc & 0x3f)).to_u8()
+    4
+}
+
+/// The number of the class called `name`.
+pub fn class_named(name: [u8]) -> Option<u8> {
+    for i in 0u64..12u64 { if std.bytes.eq(name, NAMES[i]) { return .Some(i.to_u8()) } }
+    .None
+}
+
+/// Whether the byte `c` is in `class`. No byte past ASCII is in any, in both locales.
+pub fn byte_in_class(c: u8, class: u8) -> bool {
+    if c >= 128 { return false }
+    let upper: bool = c >= 'A' && c <= 'Z'
+    let lower: bool = c >= 'a' && c <= 'z'
+    let digit: bool = c >= '0' && c <= '9'
+    match class {
+        0u8 => upper || lower,
+        1u8 => upper,
+        2u8 => lower,
+        3u8 => digit,
+        4u8 => digit || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'),
+        5u8 => c == ' ' || (c >= 9 && c <= 13),
+        6u8 => c > 32 && c < 127 && !upper && !lower && !digit,
+        7u8 => upper || lower || digit,
+        8u8 => c >= 32 && c < 127,
+        9u8 => c > 32 && c < 127,
+        10u8 => c < 32 || c == 127,
+        _ => c == ' ' || c == 9,
+    }
+}
+
+priv fn in_ranges(c: u32, ranges: [u32]) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = ranges.len / 2
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if c < ranges[mid * 2] { hi = mid } else if c > ranges[mid * 2 + 1] { lo = mid + 1 } else { return true }
+    }
+    false
+}
+
+/// `iswctype` in C.UTF-8.
+pub fn char_in_class(c: u32, class: u8) -> bool {
+    if c < 128 { return byte_in_class(c.to_u8(), class) }
+    match class {
+        0u8 => in_ranges(c, WIDE_ALPHA),
+        1u8 => in_ranges(c, WIDE_UPPER),
+        2u8 => in_ranges(c, WIDE_LOWER),
+        5u8 => in_ranges(c, WIDE_SPACE),
+        6u8 => in_ranges(c, WIDE_PUNCT),
+        7u8 => in_ranges(c, WIDE_ALPHA),
+        8u8 => in_ranges(c, WIDE_PRINT),
+        9u8 => in_ranges(c, WIDE_GRAPH),
+        10u8 => in_ranges(c, WIDE_CNTRL),
+        11u8 => in_ranges(c, WIDE_BLANK),
+        _ => false,
+    }
+}
+
+priv fn paired(c: u32, runs: [i32]) -> u32 {
+    if c > 0x10ffff { return c }
+    let x: i32 = c.to_i32()
+    let lo: u64 = 0
+    let hi: u64 = runs.len / 4
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        let at: u64 = mid * 4
+        if x < runs[at] { hi = mid }
+        else if x > runs[at + 1] { lo = mid + 1 }
+        else { return if (x - runs[at]) % runs[at + 3] == 0 { (x + runs[at + 2]).to_u32() } else { c } }
+    }
+    c
+}
+
+/// `towupper` in C.UTF-8.
+pub fn to_upper(c: u32) -> u32 {
+    if c < 128 { return if c >= 'a' && c <= 'z' { c - 32 } else { c } }
+    paired(c, TO_UPPER)
+}
+
+/// `towlower` in C.UTF-8.
+pub fn to_lower(c: u32) -> u32 {
+    if c < 128 { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+    paired(c, TO_LOWER)
+}
+
+/// Whether `\w` takes the character.
+priv fn is_word_char(c: u32) -> bool { c == '_' || char_in_class(c, ALNUM) }
+
+priv fn is_word_byte(c: u8) -> bool { c == '_' || byte_in_class(c, ALNUM) }
+
+
+@inline
+priv fn has_bit(s: [u64; 4], c: u8) -> bool { ((s[(c >> 6u8).to_u64()] >> (c & 63u8).to_u64()) & 1) != 0 }
+@inline
+priv fn set_bit(mut s: [u64; 4], c: u8) { s[(c >> 6u8).to_u64()] |= 1u64 << (c & 63u8).to_u64() }
+@inline
+priv fn clear_bit(mut s: [u64; 4], c: u8) { s[(c >> 6u8).to_u64()] &= EVERY ^ (1u64 << (c & 63u8).to_u64()) }
+priv fn no_bits(s: [u64; 4]) -> bool { (s[0] | s[1] | s[2] | s[3]) == 0 }
+priv const EVERY: u64 = 0xffffffffffffffff

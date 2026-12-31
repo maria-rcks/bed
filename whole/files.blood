@@ -1,0 +1,267 @@
+/// Files as the C library's streams handle them. When output leaves, how much input is taken, and what a
+/// message about a failure says all follow from that. The messages are those of GNU sed's `utils.c`.
+namespace whole
+
+/// The run is over. What had to be said has been said.
+pub struct Stop { code: u8 }
+
+pub const EXIT_BAD_USAGE: u8 = 1
+pub const EXIT_BAD_INPUT: u8 = 2
+pub const EXIT_PANIC: u8 = 4
+
+/// The C library's buffer for a file or a pipe.
+priv const BLOCK: u64 = 4096
+/// And ours where nobody can tell the difference.
+priv const LARGE_BLOCK: u64 = 65536
+
+/// A stream being written.
+pub struct Out {
+    fd: i32
+    name: std.bytes.Bytes
+    buf: std.bytes.Bytes
+    block: u64 = 4096
+    /// A terminal, which shows each line as it comes.
+    live: bool = false
+    open: bool = true
+}
+
+/// A stream being read.
+pub struct In {
+    fd: i32
+    name: std.bytes.Bytes
+    buf: std.bytes.Bytes
+    at: u64 = 0
+    block: u64 = 4096
+    eof: bool = false
+    /// Why the last read failed, or 0.
+    error: i32 = 0
+    /// The end was seen before this stream was ours, and holds however often it is named.
+    kept: bool = false
+    open: bool = true
+}
+
+/// The streams of a run. The first of each are standard output and input.
+pub struct Files {
+    outs: Vec<Out>
+    ins: Vec<In>
+    /// How this program was called, which comes before every message.
+    me: std.bytes.Bytes
+    /// The file to remove when the run ends early, with a zero byte at its end.
+    half_made: std.bytes.Bytes
+}
+
+pub fn text(s: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    b.push_bytes(s)
+    b
+}
+
+/// `s` with the zero byte C wants at its end.
+pub fn c_name(s: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len + 1)
+    b.push_bytes(s)
+    b.push_byte(0u8)
+    b
+}
+
+/// Writes all of `data` and answers the error, or 0.
+pub fn write_all(fd: i32, data: [u8]) -> i32 needs { host.HostSys } {
+    let rest: [u8] = data
+    while rest.len > 0 {
+        let n: i64 = try { host.HostSys.write(fd, rest, rest.len)? } catch { std.os.Errno { code } => if code == 4 { 0i64 } else { return code } }
+        rest = rest[n.to_u64()..rest.len]
+    }
+    0
+}
+
+pub fn Files.new(move me: std.bytes.Bytes) -> Files needs { host.HostSys } {
+    let live: bool = host.HostSys.isatty(1i32) == 1
+    Files {
+        outs: [Out { fd: 1, name: text("stdout"), buf: std.bytes.Bytes.new(), live }],
+        ins: [In { fd: 0, name: text("stdin"), buf: std.bytes.Bytes.new() }],
+        me: move me,
+        half_made: std.bytes.Bytes.new(),
+    }
+}
+
+/// Says `why` on standard error, after this program's name.
+pub fn Files.say(f: Files, why: [u8]) needs { host.HostSys } {
+    let line: std.bytes.Bytes = text(f.me)
+    line.push_str(": ")
+    line.push_bytes(why)
+    line.push_byte('\n')
+    let _ = write_all(2, line)
+}
+
+/// `panic`.
+pub fn Files.panic(f: Files, why: [u8]) needs { host.HostSys } fails { Stop } {
+    f.say(why)
+    fail Stop { code: EXIT_PANIC }
+}
+
+/// `before`, a name, and the system's words for an error.
+pub fn about(before: str, name: [u8], code: i32) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(before)
+    b.push_bytes(name)
+    b.push_str(": ")
+    b.push_str(host.words_of(code))
+    b
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------------------------------------
+
+/// `fwrite` into the buffer, and out of it when it is full. Answers the error, or 0.
+pub fn Out.put(mut o: Out, data: [u8]) -> i32 needs { host.HostSys } {
+    let room: u64 = o.block - o.buf.len()
+    if data.len <= room { o.buf.push_bytes(data) } else {
+        o.buf.push_bytes(data[0u64..room])
+        let e: i32 = o.drain()
+        if e != 0 { return e }
+        let rest: [u8] = data[room..data.len]
+        let whole: u64 = rest.len - rest.len % o.block
+        if whole > 0 {
+            let bad: i32 = write_all(o.fd, rest[0u64..whole])
+            if bad != 0 { return bad }
+        }
+        o.buf.push_bytes(rest[whole..rest.len])
+    }
+    if o.live { return o.drain() }
+    0
+}
+
+pub fn Out.drain(mut o: Out) -> i32 needs { host.HostSys } {
+    if o.buf.len() == 0 { return 0 }
+    let e: i32 = write_all(o.fd, o.buf)
+    o.buf.clear()
+    e
+}
+
+/// `ck_fwrite`.
+pub fn Files.write(mut f: Files, o: u64, data: [u8]) needs { host.HostSys } fails { Stop } {
+    if data.len == 0 { return }
+    let e: i32 = if f.outs[o].open { f.outs[o].put(data) } else { 9i32 }
+    if e == 0 { return }
+    let why: std.bytes.Bytes = std.bytes.Bytes.new()
+    why.push_str("couldn't write ")
+    why.push_u64(data.len)
+    why.push_str(if data.len == 1 { " item to " } else { " items to " })
+    why.push_bytes(f.outs[o].name)
+    f.panic(about("", why, e))?
+}
+
+/// `ck_fflush`.
+pub fn Files.flush(mut f: Files, o: u64) needs { host.HostSys } fails { Stop } {
+    let e: i32 = f.outs[o].drain()
+    if e != 0 && e != 9 { f.panic(about("couldn't flush ", f.outs[o].name, e))? }
+}
+
+/// `ck_fclose`. By then GNU sed has forgotten the name of any file but standard output.
+pub fn Files.close(mut f: Files, o: u64) needs { host.HostSys } fails { Stop } {
+    if !f.outs[o].open { return }
+    f.outs[o].open = false
+    let e: i32 = f.outs[o].drain()
+    if e != 0 && e != 9 { f.panic(about("couldn't flush ", if o == 0 { f.outs[o].name.view_of() } else { "<unknown>" }, e))? }
+    try { let _ = host.HostSys.close(f.outs[o].fd)? } catch { std.os.Errno { code } => f.panic(about("couldn't close ", f.outs[o].name, code))? }
+}
+
+/// Opens `name` for writing, empty.
+pub fn Files.create(mut f: Files, name: [u8]) -> u64 needs { host.HostSys } fails { Stop } {
+    let made: Result<i32, i32> = try { .Ok(host.HostSys.open_mode(c_name(name), 0o1101i32, 0o666u32)?) } catch { std.os.Errno { code } => .Err(code) }
+    match made {
+        .Ok(fd) => {
+            f.outs.push(Out { fd, name: text(name), buf: std.bytes.Bytes.new(), live: host.HostSys.isatty(fd) == 1 })
+            f.outs.len() - 1
+        },
+        .Err(code) => {
+            f.panic(about("couldn't open file ", name, code))?
+            0u64
+        },
+    }
+}
+
+/// What the C library does as a program ends: all that waits goes out, whatever comes of it.
+pub fn Files.leave(mut f: Files) needs { host.HostSys } {
+    if f.half_made.len() > 0 { let _ = try host.HostSys.unlink(f.half_made) }
+    for i in 0u64..f.outs.len() { if f.outs[i].open { let _ = f.outs[i].drain() } }
+    // Standard input goes back to where reading stopped, when it can.
+    let ahead: u64 = f.ins[0].buf.len() - f.ins[0].at
+    if ahead > 0 { let _ = host.rewind_stdin(ahead) }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------------------------------------
+
+/// Opens `name` for reading, or answers the error.
+pub fn Files.open(mut f: Files, name: [u8]) -> Result<u64, i32> needs { host.HostSys } {
+    try {
+        let fd: i32 = host.HostSys.open(c_name(name), 0i32)?
+        f.ins.push(In { fd, name: text(name), buf: std.bytes.Bytes.new() });
+        .Ok(f.ins.len() - 1)
+    } catch { std.os.Errno { code } => .Err(code) }
+}
+
+pub fn Files.close_in(mut f: Files, i: u64) needs { host.HostSys } {
+    if i == 0 || !f.ins[i].open { return }
+    f.ins[i].open = false
+    f.ins[i].buf = std.bytes.Bytes.new()
+    f.ins[i].at = 0
+    let _ = try host.HostSys.close(f.ins[i].fd)
+}
+
+/// Reads more. False at the end, which stays the end, and after a failure, which is kept in `error`.
+pub fn In.more(mut i: In) -> bool needs { host.HostSys } {
+    if i.eof || i.error != 0 { return false }
+    if i.at > 0 {
+        i.buf.consume(i.at)
+        i.at = 0
+    }
+    let had: u64 = i.buf.len()
+    let want: u64 = i.block
+    i.buf.resize(had + want, 0u8)
+    let got: u64 = 0
+    loop {
+        try { got = host.HostSys.read(i.fd, mut i.buf.slice_mut(had, had + want), want)?.to_u64() } catch { std.os.Errno { code } => {
+            if code == 4 { continue }
+            i.error = code
+        } }
+        break
+    }
+    i.buf.truncate(had + got)
+    if got == 0 && i.error == 0 { i.eof = true }
+    got > 0
+}
+
+/// The same, but a failure ends the run.
+pub fn Files.fill(mut f: Files, i: u64) -> bool needs { host.HostSys } fails { Stop } {
+    let more: bool = f.ins[i].more()
+    if f.ins[i].error != 0 { f.panic(about("read error on ", f.ins[i].name, f.ins[i].error))? }
+    more
+}
+
+/// `ck_getdelim`: adds the next line to `to`, without its end. `.None` when there is none, else whether it had an end.
+pub fn Files.line(mut f: Files, i: u64, end: u8, mut to: std.bytes.Bytes) -> Option<bool> needs { host.HostSys } fails { Stop } {
+    let seen: u64 = 0
+    loop {
+        let from: u64 = f.ins[i].at
+        let len: u64 = f.ins[i].buf.len()
+        let hit: u64 = std.bytes.find_byte(f.ins[i].buf.view_of(), from + seen, len, end)
+        if hit < len {
+            to.push_bytes(f.ins[i].buf.view_range(from, hit))
+            f.ins[i].at = hit + 1
+            return .Some(true)
+        }
+        seen = len - from
+        if !f.fill(i)? { break }
+    }
+    if seen == 0 { return .None }
+    to.push_bytes(f.ins[i].buf.view_range(f.ins[i].at, f.ins[i].buf.len()))
+    f.ins[i].at = f.ins[i].buf.len()
+    .Some(false)
+}
+
+/// Whether nothing is left to read. Looks one byte ahead. To GNU sed a failure looks like the end here.
+pub fn Files.at_end(mut f: Files, i: u64) -> bool needs { host.HostSys } { f.ins[i].at >= f.ins[i].buf.len() && !f.ins[i].more() }

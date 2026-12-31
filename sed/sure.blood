@@ -1,6 +1,6 @@
 /// Whether GNU sed is certain to accept a pattern. It refuses more than it looks: `[:space:]` in single
 /// brackets, `\1` inside its own group, `[z-a]`, `a\{2,1\}`. Running such a script anyway could change a
-/// file that GNU leaves alone. So this says yes only to forms that are known, and the original gets the
+/// file that GNU leaves alone. So this says yes only to forms that are known, and `whole` gets the
 /// rest, for its message or its own reading of it. The parser asks here as well for labels, delimiters
 /// and numbers, and hands over every script that isn't written plainly.
 namespace sed
@@ -237,6 +237,8 @@ priv fn holds_plainly(pat: [u8], basic: bool) -> bool {
         let c: u8 = if escaped { pat[i + 1u64] } else { pat[i] }
         if !escaped && c == '[' { i = bracket_end(pat, i + 1u64); continue }
         i += if escaped { 2u64 } else { 1u64 }
+        // Beside an edge of a word glibc's groups may end early: `.*foo\b\(.*\)` takes the first `foo` of two.
+        if escaped && (c == 'b' || c == '<' || c == '>') { return false }
         if escaped != basic { continue }
         if c == '|' { return false }
         if c != ')' || i >= pat.len { continue }

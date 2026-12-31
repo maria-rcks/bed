@@ -83,7 +83,7 @@ static void *block(size_t n, int *fresh) {
 }
 static size_t cap_of(void *p) { return HEAD(p)->cap; }
 
-/* What to do when there is no memory left: remove a half-made file, say what the original says, end as it
+/* What to do when there is no memory left: remove a half-made file, say what GNU sed says, end as it
    ends. Without a sentence the caller gets 0, as from any malloc. */
 static char half_made[4097];
 static const char *sentence; static int ending;

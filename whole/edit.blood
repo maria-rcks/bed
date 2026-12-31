@@ -1,0 +1,115 @@
+/// Changing files in place, and following links to them. Ported from sed 4.9's `sed/execute.c` and `utils.c`.
+namespace whole
+
+/// Where the kernel keeps a file's access list.
+priv const ACCESS: [u8] = b"system.posix_acl_access\x00"
+priv const LABEL: [u8] = b"security.selinux\x00"
+
+/// The second half of `open_next_file`: makes the new file beside the one just opened.
+priv fn begin_edit(mut r: Run) needs { host.HostSys } fails { Stop } {
+    let i: u64 = r.input.to_u64()
+    let fd: i32 = r.files.ins[i].fd
+    let shown: std.bytes.Bytes = r.in_name.clone()
+    if host.HostSys.isatty(fd) == 1 { refuse_edit(r.files, shown, "is a terminal")? }
+    let facts: host.FileFacts = try { host.facts_of_fd(fd)? } catch { std.os.Errno { .. } => host.FileFacts { dev: 0, inode: 0, mode: 0, uid: 0, gid: 0 } }
+    if (facts.mode & 0o170000u32) != 0o100000u32 { refuse_edit(r.files, shown, "not a regular file")? }
+    r.edited = Facts { mode: facts.mode, uid: facts.uid, gid: facts.gid }
+    let cut: u64 = shown.len()
+    while cut > 0 && shown.byte(cut - 1) != '/' { cut -= 1 }
+    let template: std.bytes.Bytes = std.bytes.Bytes.new()
+    if cut == 0 { template.push_byte('.') } else { template.push_bytes(shown.view_range(0u64, cut - 1)) }
+    template.push_str("/sedXXXXXX")
+    template.push_byte(0u8)
+    let len: u64 = template.len()
+    let mask: u32 = host.HostSys.umask(0o077u32)
+    let made: Result<i32, i32> = try { .Ok(host.HostSys.mkostemp(mut template.slice_mut(0u64, len), 0i32)?) } catch { std.os.Errno { code } => .Err(code) }
+    let _ = host.HostSys.umask(mask)
+    match made {
+        .Ok(new) => {
+            r.files.outs.push(Out { fd: new, name: text(template.view_range(0u64, len - 1)), buf: std.bytes.Bytes.new(), block: LARGE_BLOCK })
+            r.out = r.files.outs.len() - 1
+            // Should memory run out, it goes away with us.
+            r.files.half_made = move template
+            host.HostSys.half_made(r.files.half_made)
+            r.missing_newline = false
+        },
+        .Err(code) => r.files.panic(about("couldn't open temporary file ", template.view_range(0u64, len - 1), code))?,
+    }
+}
+
+priv fn refuse_edit(f: Files, name: [u8], why: str) needs { host.HostSys } fails { Stop } {
+    let b: std.bytes.Bytes = text("couldn't edit ")
+    b.push_bytes(name)
+    b.push_str(": ")
+    b.push_str(why)
+    f.panic(b)?
+}
+
+/// The first half of `closedown`: the new file takes the old one's owner, mode and place.
+priv fn finish_edit(mut r: Run, i: u64) needs { host.HostSys } fails { Stop } {
+    let fd: i32 = r.files.outs[r.out].fd
+    let e: Facts = r.edited
+    let owned: bool = try { let _ = host.HostSys.fchown(fd, e.uid, e.gid)?; true } catch { std.os.Errno { .. } => false }
+    if !owned { let _ = try host.HostSys.fchown(fd, 0xffffffffu32, e.gid) }
+    copy_access(r.files, r.files.ins[i].fd, fd, e.mode & 0o7777u32, r.files.outs[r.out].name)?
+    r.files.close_in(i)
+    let o: u64 = r.out
+    r.files.close(o)?
+    let new: std.bytes.Bytes = r.files.outs[o].name.clone()
+    let wish: std.bytes.Bytes = match r.o.in_place { .Some(w) => w.clone(), .None => std.bytes.Bytes.new() }
+    if !std.bytes.eq(wish, b"*") {
+        let backup: std.bytes.Bytes = std.bytes.Bytes.new()
+        for c in wish.view_of() { if c == '*' { backup.push_bytes(r.in_name) } else { backup.push_byte(c) } }
+        rename(r.files, r.in_name, backup)?
+    }
+    rename(r.files, new, r.in_name)?
+    r.files.half_made.clear()
+    host.HostSys.half_made(b"\x00")
+    r.files.outs.truncate(o)
+    r.out = 0
+}
+
+/// `copy_acl`: the mode, and the access list if there is one. A folder may have given the new file one of its own.
+priv fn copy_access(f: Files, from: i32, to: i32, mode: u32, name: [u8]) needs { host.HostSys } fails { Stop } {
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    for key in [ACCESS, LABEL] {
+        let n: i64 = try { host.HostSys.fgetxattr(from, key, mut buf.slice_mut(0u64, 4096u64), 4096u64)? } catch { std.os.Errno { .. } => 0i64 }
+        if n > 0 { let _ = try host.HostSys.fsetxattr(to, key, buf.view_of()[0u64..n.to_u64()], n.to_u64(), 0i32) }
+        else if key.len == ACCESS.len { let _ = try host.HostSys.fremovexattr(to, key) }
+    }
+    try { let _ = host.HostSys.fchmod(to, mode)? } catch { std.os.Errno { code } => f.say(about("preserving permissions for ", name, code)) }
+}
+
+/// `ck_rename`.
+priv fn rename(f: Files, from: [u8], to: [u8]) needs { host.HostSys } fails { Stop } {
+    try { let _ = host.HostSys.rename(c_name(from), c_name(to))? } catch { std.os.Errno { code } => f.panic(about("cannot rename ", from, code))? }
+}
+
+/// `follow_symlink`: what the link `name` leads to in the end. Only the last part of a path is looked at.
+priv fn follow_link(f: Files, name: [u8]) -> std.bytes.Bytes needs { host.HostSys } fails { Stop } {
+    let at: std.bytes.Bytes = text(name)
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let links: u64 = 0
+    loop {
+        let got: Result<i64, i32> = try { .Ok(host.HostSys.readlink(c_name(at), mut buf.slice_mut(0u64, 4096u64), 4096u64)?) } catch { std.os.Errno { code } => .Err(code) }
+        match got {
+            .Err(code) => {
+                if code != 22 { f.panic(about("couldn't readlink ", at, code))? }
+                return at
+            },
+            .Ok(n) => {
+                if links >= 40 { f.panic(about("couldn't follow symlink ", name, 40i32))? }
+                links += 1
+                let to: [u8] = buf.view_of()[0u64..n.to_u64()]
+                let next: std.bytes.Bytes = std.bytes.Bytes.new()
+                if to.len == 0 || to[0] != '/' {
+                    let cut: u64 = at.len()
+                    while cut > 0 && at.byte(cut - 1) != '/' { cut -= 1 }
+                    next.push_bytes(at.view_range(0u64, cut))
+                }
+                next.push_bytes(to)
+                at = move next
+            },
+        }
+    }
+}

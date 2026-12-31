@@ -631,7 +631,7 @@ priv fn fast_process_stream(prog: Program, plan: FastPlan, mut src: ChunkSource,
         }
         let reach: u64 = guard_reach(prog.guard, src.buf.view_range(0u64, cut), st.sep)
         if reach < cut {
-            // The lines before the odd one are done here; what follows is the original's.
+            // The lines before the odd one are done here; what follows is for `whole`.
             let left: std.bytes.Bytes = std.bytes.Bytes.new()
             left.push_bytes(src.buf.view_range(reach, blen))
             out.left = .Some(Remainder { taken: move left, more: !eof })
@@ -742,7 +742,7 @@ priv fn run_fast_plan(prog: Program, cfg: CliConfig, files: [str], mut out: OutW
                 .Ok(src) => fast_process_source(prog, plan, move src, mut st, mut stage, mut buf_a, mut buf_b, mut slab, mut scratch, mut out)?,
                 .Err(err) => {
                     let bad_path: str = files[k]
-                    std.sys.Stdio.eprintln("sed: can't read $bad_path: ${original.words_for(err.kind)}")
+                    std.sys.Stdio.eprintln("sed: can't read $bad_path: ${host.words_for(err.kind)}")
                     had_open_err = true
                 },
             }

@@ -1,6 +1,6 @@
 /// The system's words for each error number, as Debian's C library says them (`strerror`). musl has other
 /// words for many.
-namespace original
+namespace host
 
 priv const WORDS: [str; 134] = [
     "Success",

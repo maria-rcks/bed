@@ -1,0 +1,736 @@
+/// Running a script. Ported from sed 4.9's `sed/execute.c`.
+namespace whole
+
+/// A line, and whether it had its end.
+pub struct Line { buf: std.bytes.Bytes, start: u64 = 0, chomped: bool = true }
+
+pub fn Line.new() -> Line { Line { buf: std.bytes.Bytes.new() } }
+pub fn Line.view_of(l: Line) -> [u8] { l.buf.view_range(l.start, l.buf.len()) }
+pub fn Line.clear(mut l: Line) { l.buf.clear(); l.start = 0 }
+
+/// Something to print when the cycle ends.
+priv enum Later { Text { command: u64 }, Own { bytes: std.bytes.Bytes }, File { command: u64 } }
+
+pub struct Run {
+    files: Files
+    o: Options
+    p: Program
+    names: Vec<std.bytes.Bytes>
+    next_name: u64 = 0
+    /// The file being read, or -1.
+    input: i64 = -1
+    in_name: std.bytes.Bytes
+    line_number: u64 = 0
+    reset: bool = true
+    failed: u64 = 0
+    /// Where output goes: standard output, or the new version of the file being edited.
+    out: u64 = 0
+    missing_newline: bool = false
+    edited: Facts
+    line: Line
+    hold: Line
+    work: Line
+    later: Vec<Later>
+    replaced: bool = false
+    last_regex: i64 = -1
+    regs: Vec<i64>
+    /// How many groups the C program has room for by now. Beyond them, `\u` is dropped and not kept.
+    room: i64 = 0
+    /// How deep `--debug` is in blocks.
+    level: i64 = 0
+}
+
+/// What an edit keeps of the old file.
+@derive(Copy)
+pub struct Facts { mode: u32 = 0, uid: u32 = 0, gid: u32 = 0 }
+
+// ---------------------------------------------------------------------------------------------------------
+// Output
+// ---------------------------------------------------------------------------------------------------------
+
+priv fn owe(mut r: Run) needs { host.HostSys } fails { Stop } {
+    if r.missing_newline {
+        r.files.write(r.out, [r.o.end])?
+        r.missing_newline = false
+    }
+}
+
+priv fn settle(mut r: Run, o: u64) needs { host.HostSys } fails { Stop } { if r.o.unbuffered { r.files.flush(o)? } }
+
+/// `output_line`, to the output.
+priv fn show(mut r: Run, s: [u8], whole: bool) needs { host.HostSys } fails { Stop } {
+    owe(mut r)?
+    r.files.write(r.out, s)?
+    if whole { r.files.write(r.out, [r.o.end])? } else { r.missing_newline = true }
+    let o: u64 = r.out
+    settle(mut r, o)?
+}
+
+priv fn show_line(mut r: Run) needs { host.HostSys } fails { Stop } {
+    owe(mut r)?
+    r.files.write(r.out, r.line.view_of())?
+    if r.line.chomped { r.files.write(r.out, [r.o.end])? } else { r.missing_newline = true }
+    let o: u64 = r.out
+    settle(mut r, o)?
+}
+
+/// `output_line`, to one of the script's files. With `first`, only the first line of the pattern space.
+priv fn save_line(mut r: Run, t: u64, first: bool) needs { host.HostSys } fails { Stop } {
+    if r.p.writes[t].file < 0 { return }
+    let o: u64 = r.p.writes[t].file.to_u64()
+    if r.p.writes[t].missing_newline {
+        r.files.write(o, [r.o.end])?
+        r.p.writes[t].missing_newline = false
+    }
+    let end: u64 = r.line.buf.len()
+    let whole: bool = r.line.chomped
+    if first {
+        let at: u64 = std.bytes.find_byte(r.line.buf.view_of(), r.line.start, end, r.o.end)
+        if at < end { end = at; whole = true }
+    }
+    r.files.write(o, r.line.buf.view_range(r.line.start, end))?
+    if whole { r.files.write(o, [r.o.end])? } else { r.p.writes[t].missing_newline = true }
+    settle(mut r, o)?
+}
+
+/// `print_file`: a file that can't be opened is as good as an empty one.
+priv fn copy_file(mut r: Run, command: u64) needs { host.HostSys } fails { Stop } {
+    let opened: Result<u64, i32> = r.files.open(r.p.commands[command].name)
+    if opened is .Ok(i) {
+        while r.files.fill(i)? {
+            let o: u64 = r.out
+            let data: std.bytes.Bytes = std.mem.replace(mut r.files.ins[i].buf, std.bytes.Bytes.new())
+            r.files.write(o, data)?
+        }
+        r.files.close_in(i)
+        // Nothing refers to it any more.
+        r.files.ins.truncate(i)
+    }
+}
+
+/// `dump_append_queue`.
+priv fn show_later(mut r: Run) needs { host.HostSys } fails { Stop } {
+    owe(mut r)?
+    let list: Vec<Later> = std.mem.replace(mut r.later, [])
+    for l in list {
+        match l {
+            .Text { command } => { if r.p.commands[command].text is .Some(t) { r.files.write(r.out, t)? } },
+            .Own { bytes } => r.files.write(r.out, bytes)?,
+            .File { command } => copy_file(mut r, command)?,
+        }
+    }
+    let o: u64 = r.out
+    settle(mut r, o)?
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------------------------------------
+
+/// `open_next_file`.
+priv fn open_next(mut r: Run) needs { host.HostSys } fails { Stop } {
+    let name: std.bytes.Bytes = r.names[r.next_name].clone()
+    r.next_name += 1
+    let editing: bool = r.o.in_place is .Some(_)
+    r.in_name = name.clone()
+    if std.bytes.eq(name, b"-") && !editing {
+        r.files.ins[0].eof = r.files.ins[0].kept
+        r.input = 0
+    } else {
+        if r.o.follow_links { r.in_name = follow_link(r.files, name)? }
+        match r.files.open(r.in_name) {
+            .Ok(i) => {
+                r.input = i.to_i64()
+                r.files.ins[i].name = name.clone()
+            },
+            .Err(code) => {
+                r.files.say(about("can't read ", name, code))
+                r.input = -1
+                r.failed += 1
+                return
+            },
+        }
+    }
+    let i: u64 = r.input.to_u64()
+    r.files.ins[i].block = if r.o.unbuffered { 1u64 } else { input_block(r) }
+    if editing { begin_edit(mut r)? } else { r.out = 0 }
+}
+
+/// How much to read at once. Only a script that stops early, or runs a program that reads as well, shows it.
+priv fn input_block(r: Run) -> u64 {
+    for c in r.p.commands { if c.cmd == 'q' || c.cmd == 'Q' || c.cmd == 'e' { return 4096 } }
+    for s in r.p.substs { if s.eval { return 4096 } }
+    65536
+}
+
+/// `closedown`.
+priv fn close_input(mut r: Run) needs { host.HostSys } fails { Stop } {
+    if r.input < 0 { return }
+    let i: u64 = r.input.to_u64()
+    if r.o.in_place is .Some(_) { finish_edit(mut r, i)? } else { r.files.close_in(i) }
+    if i > 0 && i + 1 == r.files.ins.len() { r.files.ins.truncate(i) }
+    r.input = -1
+}
+
+/// `read_pattern_space`. False at the end of all input.
+priv fn read_next(mut r: Run, append: bool) -> bool needs { host.HostSys } fails { Stop } {
+    if r.later.len() > 0 { show_later(mut r)? }
+    r.replaced = false
+    if !append { r.line.clear() }
+    r.line.chomped = true
+    loop {
+        if r.input >= 0 {
+            if r.files.line(r.input.to_u64(), r.o.end, mut r.line.buf)? is .Some(whole) {
+                if !whole { r.line.chomped = false }
+                break
+            }
+        }
+        close_input(mut r)?
+        if r.next_name >= r.names.len() { return false }
+        if r.reset {
+            r.line_number = 0
+            r.hold.clear()
+            for i in 0u64..r.p.commands.len() {
+                let active: bool = if r.p.commands[i].a1 is .Some(a) { a.kind is .Num && a.n == 0 } else { false }
+                r.p.commands[i].range = if active { .Active } else { .Inactive }
+            }
+            for i in 0u64..r.p.reads.len() { if !r.p.reads[i].special && r.p.reads[i].file >= 0 { rewind(mut r.files, r.p.reads[i].file.to_u64()) } }
+            if r.o.in_place is .Some(_) { r.missing_newline = false }
+            r.reset = r.o.separate
+        }
+        open_next(mut r)?
+    }
+    r.line_number += 1
+    true
+}
+
+priv fn rewind(mut f: Files, i: u64) needs { host.HostSys } {
+    let moved: bool = try { let _ = host.HostSys.lseek(f.ins[i].fd, 0i64, 0i32)?; true } catch { std.os.Errno { .. } => false }
+    if moved { f.ins[i].buf.clear(); f.ins[i].at = 0 }
+    f.ins[i].eof = false
+}
+
+/// `test_eof`: whether this is the last line. May go on to the next file to find out.
+priv fn at_last(mut r: Run) -> bool needs { host.HostSys } fails { Stop } {
+    if r.input >= 0 && !r.files.at_end(r.input.to_u64()) { return false }
+    if r.o.separate { return true }
+    loop {
+        close_input(mut r)?
+        if r.next_name >= r.names.len() { return true }
+        open_next(mut r)?
+        if r.input >= 0 && !r.files.at_end(r.input.to_u64()) { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Addresses
+// ---------------------------------------------------------------------------------------------------------
+
+priv fn found(mut r: Run, which: i64) -> bool needs { host.HostSys } fails { Stop } {
+    find(r.files, r.o, mut r.p, mut r.last_regex, which, r.line.view_of(), 0, 0, mut r.regs)?
+}
+
+@overflow(wrap)
+priv fn matches(mut r: Run, a: Addr) -> bool needs { host.HostSys } fails { Stop } {
+    match a.kind {
+        .Null => true,
+        .Regex => found(mut r, a.regex)?,
+        .Mod => r.line_number >= a.n && (r.line_number - a.n) % a.step == 0,
+        .Step | .StepMod => a.n <= r.line_number,
+        .Last => at_last(mut r)?,
+        .Num => a.n == r.line_number,
+    }
+}
+
+/// `match_address_p`.
+@overflow(wrap)
+priv fn selected(mut r: Run, i: u64) -> bool needs { host.HostSys } fails { Stop } {
+    let .Some(a1) = r.p.commands[i].a1 else { return true }
+    let second: Option<Addr> = r.p.commands[i].a2
+    let .Some(a2) = second else { return matches(mut r, a1)? }
+    let n: u64 = r.line_number
+    if !(r.p.commands[i].range is .Active) {
+        if a1.kind is .Num {
+            if r.p.commands[i].range is .Closed || n < a1.n { return false }
+        } else if !matches(mut r, a1)? { return false }
+        r.p.commands[i].range = .Active
+        match a2.kind {
+            .Regex => return true,
+            .Num => {
+                if n >= a2.n { r.p.commands[i].range = .Closed }
+                return n <= a2.n || matches(mut r, a1)?
+            },
+            .Step => {
+                a2.n = n + a2.step
+                r.p.commands[i].a2 = .Some(a2)
+                return true
+            },
+            .StepMod => {
+                a2.n = n + a2.step - n % a2.step
+                r.p.commands[i].a2 = .Some(a2)
+                return true
+            },
+            _ => (),
+        }
+    }
+    if a2.kind is .Num {
+        if n >= a2.n { r.p.commands[i].range = .Closed }
+        return n <= a2.n
+    }
+    if matches(mut r, a2)? { r.p.commands[i].range = .Closed }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------------------------------------
+
+/// `do_list`.
+priv fn list(mut r: Run, wrap: i64) needs { host.HostSys } fails { Stop } {
+    owe(mut r)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let width: i64 = 0
+    for c in r.line.view_of() {
+        let form: [u8; 4] = [92u8, 0u8, 0u8, 0u8]
+        let size: u64 = 2
+        if c >= 32 && c < 127 {
+            if c == '\\' { form[1] = c } else { form[0] = c; size = 1 }
+        } else {
+            let named: u8 = match c { 7u8 => 'a', 8u8 => 'b', 12u8 => 'f', 10u8 => 'n', 13u8 => 'r', 9u8 => 't', 11u8 => 'v', _ => 0u8 }
+            if named != 0 { form[1] = named } else {
+                form[1] = 48u8 + (c >> 6u8)
+                form[2] = 48u8 + ((c >> 3u8) & 7u8)
+                form[3] = 48u8 + (c & 7u8)
+                size = 4
+            }
+        }
+        if width + size.to_i64() >= wrap && wrap > 0 {
+            out.push_byte('\\')
+            out.push_byte(r.o.end)
+            width = 0
+        }
+        out.push_bytes(form[0u64..size])
+        width += size.to_i64()
+    }
+    out.push_byte('$')
+    out.push_byte(r.o.end)
+    let o: u64 = r.out
+    r.files.write(o, out)?
+    settle(mut r, o)?
+}
+
+/// `str_append_modified`.
+priv fn add_cased(o: Options, mut to: std.bytes.Bytes, s: [u8], how: u8) {
+    let kind: u8 = how
+    if kind == ASIS { to.push_bytes(s); return }
+    let i: u64 = 0
+    while i < s.len {
+        let wc: u32 = 0
+        let n: i64 = 1
+        if o.utf8 {
+            let st: gnuregex.MbState = gnuregex.MbState {}
+            n = gnuregex.next_char(s, i, s.len - i, mut st, mut wc)
+        } else { wc = s[i].to_u32() }
+        if n == -1 {
+            // Bytes that are no character use up a `\u`.
+            kind &= 3u8
+            if kind == ASIS { to.push_bytes(s[i..s.len]); return }
+            to.push_byte(s[i])
+            i += 1
+            continue
+        }
+        if n <= 0 { to.push_bytes(s[i..s.len]); return }
+        i += n.to_u64()
+        let first: bool = (kind & MODIFIERS) != 0
+        let up: bool = if first { (kind & UPPERCASE_FIRST) != 0 } else { (kind & UPPERCASE) != 0 }
+        kind &= 3u8
+        if o.utf8 {
+            let buf: [u8; 6] = [0u8; 6]
+            let size: u64 = gnuregex.put_char(if up { gnuregex.to_upper(wc) } else { gnuregex.to_lower(wc) }, mut buf)
+            to.push_bytes(buf[0u64..size])
+        } else if wc < 128 { to.push_byte((if up { gnuregex.to_upper(wc) } else { gnuregex.to_lower(wc) }).to_u8()) }
+        // In C no byte past ASCII is a character, and GNU sed writes what `wctob` answers then, which is -1.
+        else { to.push_byte(255u8) }
+        if first && kind == ASIS { to.push_bytes(s[i..s.len]); return }
+    }
+}
+
+/// `append_replacement`.
+priv fn add_replacement(mut r: Run, s: u64) {
+    let kept: u8 = 0
+    for i in 0u64..r.p.substs[s].parts.len() {
+        let part: Part = r.p.substs[s].parts[i]
+        let kind: u8 = if (part.kind & MODIFIERS) != 0 { part.kind } else { part.kind | kept }
+        kept = 0
+        if part.prefix.len() > 0 {
+            add_cased(r.o, mut r.work.buf, part.prefix, kind)
+            kind &= 3u8
+        }
+        if part.group < 0 || part.group >= r.room { continue }
+        let k: u64 = 2 * part.group.to_u64()
+        let from: i64 = if k < r.regs.len() { r.regs[k] } else { -1i64 }
+        let to: i64 = if k < r.regs.len() { r.regs[k + 1] } else { -1i64 }
+        // `\u` waits for a group that isn't empty.
+        if from == to { if (part.kind & MODIFIERS) != 0 { kept = kind & MODIFIERS } }
+        else { add_cased(r.o, mut r.work.buf, r.line.buf.view_range(r.line.start + from.to_u64(), r.line.start + to.to_u64()), kind) }
+    }
+}
+
+priv fn search(mut r: Run, s: u64, from: u64) -> bool needs { host.HostSys } fails { Stop } {
+    let hit: bool = find(r.files, r.o, mut r.p, mut r.last_regex, r.p.substs[s].regex, r.line.view_of(), from, r.p.substs[s].max_group + 1, mut r.regs)?
+    if hit {
+        let alone: bool = r.p.regexes[r.last_regex.to_u64()].pat.len() == 1
+        r.room = std.num.max(r.room, if alone { 1i64 } else { r.p.regexes[r.last_regex.to_u64()].pattern.groups().to_i64() + 2 })
+    }
+    hit
+}
+
+/// `do_subst`.
+priv fn substitute(mut r: Run, s: u64) needs { host.HostSys } fails { Stop } {
+    r.work.clear()
+    if !search(mut r, s, 0)? { return }
+    if r.o.debug { show_registers(mut r)? }
+    let number: u64 = r.p.substs[s].number
+    let global: bool = r.p.substs[s].global
+    let len: u64 = r.line.buf.len() - r.line.start
+    let short: bool = false
+    if r.p.substs[s].parts.len() == 0 && number <= 1 {
+        if r.regs[0] == 0 && !global {
+            r.line.start += r.regs[1].to_u64()
+            short = true
+        } else if r.regs[1].to_u64() == len {
+            r.line.buf.truncate(r.line.start + r.regs[0].to_u64())
+            short = true
+        }
+    }
+    if short { r.replaced = true } else {
+        let start: u64 = 0
+        let last_end: u64 = 0
+        let count: u64 = 0
+        loop {
+            let offset: u64 = r.regs[0].to_u64()
+            let end: u64 = r.regs[1].to_u64()
+            let matched: u64 = end - offset
+            if start < offset { r.work.buf.push_bytes(r.line.buf.view_range(r.line.start + start, r.line.start + offset)) }
+            let again: bool = true
+            let counts: bool = matched > 0 || count == 0 || offset > last_end
+            if counts { count += 1 }
+            if counts && count >= number {
+                r.replaced = true
+                add_replacement(mut r, s)
+                again = global
+            } else {
+                if matched == 0 {
+                    if offset >= len { start = offset; break }
+                    matched = 1
+                }
+                r.work.buf.push_bytes(r.line.buf.view_range(r.line.start + offset, r.line.start + offset + matched))
+            }
+            start = offset + matched
+            last_end = end
+            if !again || start > len || !search(mut r, s, start)? { break }
+        }
+        if start < len { r.work.buf.push_bytes(r.line.buf.view_range(r.line.start + start, r.line.buf.len())) }
+        r.work.chomped = r.line.chomped
+        std.mem.swap(mut r.line, mut r.work)
+        if count < number { return }
+    }
+    if r.p.substs[s].print == 1 { show_line(mut r)? }
+    if r.p.substs[s].eval {
+        let command: std.bytes.Bytes = c_name(r.line.view_of())
+        r.work.clear()
+        run_program(mut r, command, false)?
+        std.mem.swap(mut r.line, mut r.work)
+        drop_end(mut r)
+    }
+    if r.p.substs[s].print == 2 { show_line(mut r)? }
+    if r.p.substs[s].out >= 0 {
+        let t: u64 = r.p.substs[s].out.to_u64()
+        save_line(mut r, t, false)?
+    }
+}
+
+priv fn drop_end(mut r: Run) {
+    let n: u64 = r.line.buf.len()
+    if n > r.line.start && r.line.buf.byte(n - 1) == r.o.end { r.line.buf.truncate(n - 1) }
+}
+
+/// `popen` and all it prints, to the output with `shown`, else to `work`.
+priv fn run_program(mut r: Run, command: [u8], shown: bool) needs { host.HostSys } fails { Stop } {
+    let ends: [i32; 2] = [0i32; 2]
+    let child: i32 = try {
+        let _ = host.HostSys.pipe2(mut ends, 0o2000000i32)?
+        host.HostSys.fork()?
+    } catch { std.os.Errno { .. } => {
+        r.files.panic("error in subprocess")?
+        0i32
+    } }
+    if child == 0 {
+        let _ = try host.HostSys.dup2(ends[1], 1i32)
+        host.exec_shell(command)
+        host.HostSys.quit(127i32)
+    }
+    let _ = try host.HostSys.close(ends[1])
+    if shown { owe(mut r)? }
+    r.files.ins.push(In { fd: ends[0], name: text("<unknown>"), buf: std.bytes.Bytes.new() })
+    let i: u64 = r.files.ins.len() - 1
+    while r.files.fill(i)? {
+        let data: std.bytes.Bytes = std.mem.replace(mut r.files.ins[i].buf, std.bytes.Bytes.new())
+        if shown { r.files.write(r.out, data)? } else { r.work.buf.push_bytes(data) }
+    }
+    r.files.close_in(i)
+    r.files.ins.truncate(i)
+    let status: [i32; 1] = [0i32]
+    loop {
+        try { let _ = host.HostSys.waitpid(child, mut status, 0i32)? } catch { std.os.Errno { code } => if code == 4 { continue } }
+        break
+    }
+    let o: u64 = r.out
+    if shown { settle(mut r, o)? }
+}
+
+/// `y`.
+priv fn translate(mut r: Run, c: u64) {
+    let n: u64 = r.p.commands[c].pairs.len()
+    if !r.o.utf8 {
+        let map: [u8; 256] = [0u8; 256]
+        for i in 0u64..256u64 { map[i] = i.to_u8() }
+        for i in 0u64..n / 2 { map[r.p.commands[c].pairs[2 * i].byte(0u64).to_u64()] = r.p.commands[c].pairs[2 * i + 1].byte(0u64) }
+        for i in r.line.start..r.line.buf.len() { r.line.buf.set(i, map[r.line.buf.byte(i).to_u64()]) }
+        return
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(r.line.buf.len())
+    let st: gnuregex.MbState = gnuregex.MbState {}
+    let s: [u8] = r.line.view_of()
+    let i: u64 = 0
+    while i < s.len {
+        let wc: u32 = 0
+        let size: i64 = gnuregex.next_char(s, i, s.len - i, mut st, mut wc)
+        if size <= 0 { size = 1 }
+        let here: [u8] = s[i..i + size.to_u64()]
+        let hit: bool = false
+        for k in 0u64..n / 2 {
+            if starts_same(here, r.p.commands[c].pairs[2 * k]) {
+                out.push_bytes(r.p.commands[c].pairs[2 * k + 1])
+                hit = true
+                break
+            }
+        }
+        if !hit { out.push_bytes(here) }
+        i += size.to_u64()
+    }
+    r.line.buf = move out
+    r.line.start = 0
+}
+
+/// `strncmp` over as many bytes as `a` has: a byte that is no character is the same as the first of one.
+priv fn starts_same(a: [u8], b: [u8]) -> bool {
+    for i in 0u64..a.len {
+        let x: u8 = if i < b.len { b[i] } else { 0u8 }
+        if a[i] != x { return false }
+        if x == 0 { return true }
+    }
+    true
+}
+
+/// `line_append`: `x`'s text after an end of line, at the end of `to`.
+priv fn append_line(mut to: Line, from: Line, end: u8) {
+    to.buf.push_byte(end)
+    to.buf.push_bytes(from.view_of())
+    to.chomped = from.chomped
+}
+
+/// `execute_program`: runs the script on the line. Answers the status when the run is over, or -1.
+priv fn cycle(mut r: Run) -> i64 needs { host.HostSys } fails { Stop } {
+    let i: u64 = 0
+    let count: u64 = r.p.commands.len()
+    let debug: bool = r.o.debug
+    while i < count {
+        if debug { show_command(mut r, i, "COMMAND: ")? }
+        if selected(mut r, i)? == r.p.commands[i].bang { i += 1; continue }
+        let cmd: u8 = r.p.commands[i].cmd
+        match cmd {
+            'a' => r.later.push(Later.Text { command: i }),
+            '{' | 'b' => { i = r.p.commands[i].jump; continue },
+            '}' | ':' => (),
+            'c' => {
+                if !(r.p.commands[i].range is .Active) { show_text(mut r, i)? }
+                if debug { debug_line(mut r, "END-OF-CYCLE:")? }
+                return -1
+            },
+            'd' => {
+                if debug { debug_line(mut r, "END-OF-CYCLE:")? }
+                return -1
+            },
+            'D' => {
+                let at: u64 = std.bytes.find_byte(r.line.buf.view_of(), r.line.start, r.line.buf.len(), r.o.end)
+                if at >= r.line.buf.len() { return -1 }
+                r.line.start = at + 1
+                if r.line.start > 4096 && r.line.start > r.line.buf.len() / 2 {
+                    r.line.buf.consume(r.line.start)
+                    r.line.start = 0
+                }
+                i = 0
+                if debug { show_space(mut r, false)? }
+                continue
+            },
+            'e' => {
+                let command: Option<std.bytes.Bytes> = if r.p.commands[i].text is .Some(t) { .Some(c_name(t.view_range(0u64, t.len() - 1))) } else { .None }
+                if command is .Some(t) {
+                    run_program(mut r, t, true)?
+                    // GNU sed ends the text for C in place, which `--debug` shows from then on.
+                    if r.p.commands[i].text is .Some(old) { let ended: std.bytes.Bytes = old.clone(); ended.set(ended.len() - 1, 0u8); r.p.commands[i].text = .Some(move ended) }
+                } else {
+                    let line: std.bytes.Bytes = c_name(r.line.view_of())
+                    r.work.clear()
+                    run_program(mut r, line, false)?
+                    std.mem.swap(mut r.line, mut r.work)
+                    drop_end(mut r)
+                }
+            },
+            'g' => {
+                r.line.clear()
+                r.line.buf.push_bytes(r.hold.view_of())
+                r.line.chomped = r.hold.chomped
+                if debug { show_space(mut r, true)? }
+            },
+            'G' => {
+                append_line(mut r.line, r.hold, r.o.end)
+                if debug { show_space(mut r, false)? }
+            },
+            'h' => {
+                r.hold.clear()
+                r.hold.buf.push_bytes(r.line.view_of())
+                r.hold.chomped = r.line.chomped
+                if debug { show_space(mut r, true)? }
+            },
+            'H' => {
+                append_line(mut r.hold, r.line, r.o.end)
+                if debug { show_space(mut r, true)? }
+            },
+            'i' => show_text(mut r, i)?,
+            'l' => {
+                let wrap: i64 = if r.p.commands[i].number == -1 { r.o.wrap } else { r.p.commands[i].number.to_i64() }
+                list(mut r, wrap)?
+            },
+            'n' => {
+                if !r.o.quiet { show_line(mut r)? }
+                if at_last(mut r)? || !read_next(mut r, false)? {
+                    if debug { debug_line(mut r, "END-OF-CYCLE:")? }
+                    return -1
+                }
+                if debug { show_space(mut r, false)? }
+            },
+            'N' => {
+                let had: u64 = r.line.buf.len()
+                r.line.buf.push_byte(r.o.end)
+                if at_last(mut r)? || !read_next(mut r, true)? {
+                    if debug { debug_line(mut r, "END-OF-CYCLE:")? }
+                    r.line.buf.truncate(had)
+                    if r.o.posix is .Extended && !r.o.quiet { show_line(mut r)? }
+                    return -1
+                }
+                if debug { show_space(mut r, false)? }
+            },
+            'p' => show_line(mut r)?,
+            'P' => {
+                let end: u64 = r.line.buf.len()
+                let at: u64 = std.bytes.find_byte(r.line.buf.view_of(), r.line.start, end, r.o.end)
+                if at >= end { show_line(mut r)? } else {
+                    let first: std.bytes.Bytes = text(r.line.buf.view_range(r.line.start, at))
+                    show(mut r, first, true)?
+                }
+            },
+            'q' => {
+                if !r.o.quiet { show_line(mut r)? }
+                show_later(mut r)?
+                return if r.p.commands[i].number == -1 { 0i64 } else { r.p.commands[i].number.to_i64() & 255 }
+            },
+            'Q' => return if r.p.commands[i].number == -1 { 0i64 } else { r.p.commands[i].number.to_i64() & 255 },
+            'r' => if r.p.commands[i].append { r.later.push(Later.File { command: i }) } else { copy_file(mut r, i)? },
+            'R' => {
+                let file: i64 = r.p.reads[r.p.commands[i].which.to_u64()].file
+                if file >= 0 && !r.files.ins[file.to_u64()].eof {
+                    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+                    if r.files.line(file.to_u64(), r.o.end, mut bytes)? is .Some(whole) {
+                        if whole { bytes.push_byte(r.o.end) }
+                        r.later.push(Later.Own { bytes: move bytes })
+                    }
+                }
+            },
+            's' => {
+                let s: u64 = r.p.commands[i].which.to_u64()
+                substitute(mut r, s)?
+                if debug { show_space(mut r, false)? }
+            },
+            't' => if r.replaced {
+                r.replaced = false
+                i = r.p.commands[i].jump
+                continue
+            },
+            'T' => if r.replaced { r.replaced = false } else {
+                i = r.p.commands[i].jump
+                continue
+            },
+            'w' | 'W' => {
+                let t: u64 = r.p.commands[i].which.to_u64()
+                save_line(mut r, t, cmd == 'W')?
+            },
+            'x' => {
+                std.mem.swap(mut r.line, mut r.hold)
+                if debug { show_space(mut r, false)?; show_space(mut r, true)? }
+            },
+            'y' => {
+                translate(mut r, i)
+                if debug { show_space(mut r, false)? }
+            },
+            'z' => {
+                r.line.clear()
+                if debug { show_space(mut r, false)? }
+            },
+            '=' | 'F' => {
+                owe(mut r)?
+                let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                if cmd == 'F' { b.push_bytes(r.in_name) } else { b.push_u64(r.line_number) }
+                b.push_byte(r.o.end)
+                let o: u64 = r.out
+                r.files.write(o, b)?
+                settle(mut r, o)?
+            },
+            _ => {
+                let why: std.bytes.Bytes = text("INTERNAL ERROR: Bad cmd ")
+                why.push_byte(cmd)
+                r.files.panic(why)?
+            },
+        }
+        i += 1
+    }
+    if debug { debug_line(mut r, "END-OF-CYCLE:")? }
+    if !r.o.quiet { show_line(mut r)? }
+    -1
+}
+
+/// The text of `i` and `c`. Without any there is not even an empty line.
+priv fn show_text(mut r: Run, i: u64) needs { host.HostSys } fails { Stop } {
+    let t: Option<std.bytes.Bytes> = r.p.commands[i].text.clone()
+    if t is .Some(b) { show(mut r, b.view_range(0u64, b.len() - 1), true)? }
+}
+
+/// `process_files`, and what `main` does after it. Answers the exit status.
+pub fn run_all(mut r: Run) -> u8 needs { host.HostSys } fails { Stop } {
+    let status: u8 = 0
+    while read_next(mut r, false)? {
+        if r.o.debug { show_input(mut r)? }
+        let s: i64 = cycle(mut r)?
+        if s != -1 { status = s.to_u8(); break }
+    }
+    close_input(mut r)?
+    if r.failed > 0 { status = EXIT_BAD_INPUT }
+    let i: u64 = r.p.writes.len()
+    while i > 0 {
+        i -= 1
+        if r.p.writes[i].file > 0 && !r.p.writes[i].special { r.files.close(r.p.writes[i].file.to_u64())? }
+    }
+    r.files.close(0)?
+    status
+}

@@ -81,7 +81,7 @@ priv fn io_open_write_fd(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Se
     try {
         std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 438u32)?
     } catch {
-        std.sys.IoError { kind, .. } => fail make_error_code("couldn't open file $path: ${original.words_for(kind)}", 4u8),
+        std.sys.IoError { kind, .. } => fail make_error_code("couldn't open file $path: ${host.words_for(kind)}", 4u8),
     }
 }
 
@@ -126,7 +126,7 @@ priv fn io_write_stderr_or_fail(data: [u8]) needs { SedHost } fails { SedError }
 /// record's text and its separator as two items through a 4096-byte buffer, so the item it names is
 /// the first one that doesn't fit; output that fits entirely fails at the last flush.
 priv fn write_failure(sent: u64, data: [u8], next: [u8], total: u64, sep: u8, kind: std.sys.IoKind, name: str) -> str {
-    let why: str = original.words_for(kind)
+    let why: str = host.words_for(kind)
     // By then GNU has forgotten what the file is called.
     let last: str = if name == "stdout" { name } else { "<unknown>" }
     if sent + data.len < OUT_BLOCK || (sent + data.len == OUT_BLOCK && next.len == 0u64 && std.bytes.find_byte(data, 0u64, data.len, sep) < data.len) { return "couldn't flush $last: $why" }
@@ -199,7 +199,7 @@ pub struct OutWriter {
     sep: u8 = '\n',
     /// The file being written, as messages name it.
     name: str = "",
-    /// Set when the original has to do the rest of the input.
+    /// Set when `whole` has to do the rest of the input.
     left: Option<Remainder> = .None,
 }
 
@@ -670,7 +670,7 @@ pub fn ChunkSource.read_more(mut s: ChunkSource) -> u64 needs { std.sys.Fs, std.
             }
         }
     } catch {
-        std.sys.IoError { kind, .. } => fail SedError { msg: "read error on ${s.name}: ${original.words_for(kind)}", code: 4u8, reading: true },
+        std.sys.IoError { kind, .. } => fail SedError { msg: "read error on ${s.name}: ${host.words_for(kind)}", code: 4u8, reading: true },
     }
     if !s.live && got >= IO_BUF_CAP { s.large = true }
     s.remaining -= std.num.min(got, s.remaining)
@@ -837,7 +837,7 @@ priv fn LineReader.open_current(mut r: LineReader) -> bool needs { std.sys.Fs, s
             },
             .Err(err) => {
                 r.had_error = true
-                std.sys.Stdio.eprintln("sed: can't read $path: ${original.words_for(err.kind)}")
+                std.sys.Stdio.eprintln("sed: can't read $path: ${host.words_for(err.kind)}")
                 r.cur_file += 1u64
             },
         }
@@ -921,7 +921,7 @@ priv fn LineReader.refill(mut r: LineReader) -> u64 needs { std.sys.Fs, std.sys.
         .Err(err) => {
             let listed: str = if r.cur_file < r.files.len() { r.files[r.cur_file] } else { "-" }
             let cur_name: str = if listed == "-" { r.stdin_name.clone() } else { listed }
-            fail SedError { msg: "read error on $cur_name: ${original.words_for(err.kind)}", code: 4u8, reading: true }
+            fail SedError { msg: "read error on $cur_name: ${host.words_for(err.kind)}", code: 4u8, reading: true }
         },
     }
     skip

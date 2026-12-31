@@ -1,0 +1,277 @@
+/// Text that `\1` repeats: finding what a group may have held when its reference is met. Ported from glibc
+/// 2.41's `posix/regexec.c`.
+namespace gnuregex
+
+/// `search_cur_bkref_entry`: the first repeat noted at `at`, or -1.
+priv fn first_back(backs: [BackRef], at: i64) -> i64 {
+    let lo: u64 = 0
+    let hi: u64 = backs.len
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if backs[mid].at < at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < backs.len && backs[lo].at == at { lo.to_i64() } else { -1i64 }
+}
+
+/// `match_ctx_add_entry`.
+priv fn note_back(mut m: Search, node: i64, at: i64, from: i64, to: i64) {
+    let n: u64 = m.backs.len()
+    if n > 0 && m.backs[n - 1].at == at { m.backs[n - 1].more = true }
+    m.backs.push(BackRef { node, at, from, to, reach: if from == to { EVERY } else { 0u64 } })
+    if m.longest < to - from { m.longest = to - from }
+}
+
+/// `check_subexp_matching_top`: notes the groups that begin here and are asked for later.
+priv fn note_starts(d: Dfa, mut m: Search, nodes: [i64], at: i64) {
+    for n in nodes {
+        let t: Token = d.nodes[n.to_u64()]
+        if t.kind == OP_OPEN_SUBEXP && t.idx < 64 && (d.used_bkref & (1u64 << t.idx.to_u64())) != 0 {
+            m.starts.push(GroupStart { node: n, at, path: Path { log: [] }, ends: [] })
+        }
+    }
+}
+
+/// `transit_state_bkref`: writes down where each `\1` among `nodes` leads.
+priv fn follow_backs(mut d: Dfa, mut m: Search, raw: [u8], nodes: [i64]) {
+    let at: i64 = m.input.cur
+    let here: u64 = at.to_u64()
+    for n in nodes {
+        let t: Token = d.nodes[n.to_u64()]
+        if t.kind != OP_BACK_REF { continue }
+        if t.constraint != 0 && breaks_next(t.constraint, m.input.context(d, raw, at)) { continue }
+        let k: u64 = m.backs.len()
+        find_repeats(mut d, mut m, raw, n, at)
+        while k < m.backs.len() {
+            let b: BackRef = m.backs[k]
+            k += 1
+            if b.node != n || b.at != at { continue }
+            let size: i64 = b.to - b.from
+            let next: u64 = (if size == 0 { d.edests[n.to_u64()][0] } else { d.nexts[n.to_u64()] }).to_u64()
+            let after: Vec<i64> = d.eclosures[next].clone()
+            let to: i64 = at + size
+            let context: u32 = m.input.context(d, raw, to - 1)
+            let old: i64 = m.log[to.to_u64()]
+            let had: u64 = if m.log[here] < 0 { 0u64 } else { d.states[m.log[here].to_u64()].nodes.len() }
+            let all: Vec<i64> = if old < 0 { after.clone() } else { union_of(d.states[old.to_u64()].entrance_nodes(), after) }
+            m.log[to.to_u64()] = d.state_in(all, context)
+            if size == 0 && m.log[here] >= 0 && d.states[m.log[here].to_u64()].nodes.len() > had {
+                note_starts(d, mut m, after, at)
+                follow_backs(mut d, mut m, raw, after)
+            }
+        }
+    }
+}
+
+/// `get_subexp`: finds every text the group of `node` may have held that comes again at `at`.
+priv fn find_repeats(mut d: Dfa, mut m: Search, raw: [u8], node: i64, at: i64) {
+    let k: i64 = first_back(m.backs, at)
+    while k >= 0 {
+        let b: BackRef = m.backs[k.to_u64()]
+        if b.node == node { return }
+        if !b.more { break }
+        k += 1
+    }
+    let group: i64 = d.nodes[node.to_u64()].idx
+    let s: u64 = 0
+    while s < m.starts.len() {
+        let top: u64 = s
+        s += 1
+        if d.nodes[m.starts[top].node.to_u64()].idx != group { continue }
+        let from: i64 = m.starts[top].at
+        let there: i64 = from
+        let here: i64 = at
+        let i: u64 = 0
+        let ends: u64 = m.starts[top].ends.len()
+        while i < ends {
+            let size: i64 = m.starts[top].ends[i].at - there
+            if size > 0 {
+                if here + size > m.input.valid_len {
+                    if here + size > m.input.len { break }
+                    reach(mut m, raw, here + size)
+                }
+                let same: bool = true
+                for j in 0i64..size { if m.input.at(raw, here + j) != m.input.at(raw, there + j) { same = false; break } }
+                if !same { break }
+            }
+            here += size
+            there += size
+            let _ = try_repeat(mut d, mut m, raw, top, i, node, at)
+            i += 1
+        }
+        if i < ends { continue }
+        if i > 0 { there += 1 }
+        while there <= at {
+            if there > from {
+                if here >= m.input.valid_len {
+                    if here >= m.input.len { break }
+                    extend(mut m, raw, here + 1)
+                }
+                here += 1
+                if m.input.at(raw, here - 1) != m.input.at(raw, there - 1) { break }
+            }
+            let state: i64 = m.log[there.to_u64()]
+            let close: i64 = if state < 0 { -1i64 } else { group_node(d, d.states[state.to_u64()].nodes, group, OP_CLOSE_SUBEXP) }
+            if close != -1 {
+                let path: Path = std.mem.replace(mut m.starts[top].path, Path { log: [] })
+                let start: i64 = m.starts[top].node
+                let ok: bool = arrives(mut d, mut m, raw, mut path, start, from, close, there, OP_CLOSE_SUBEXP)
+                m.starts[top].path = move path
+                if ok {
+                    m.starts[top].ends.push(GroupEnd { node: close, at: there, path: Path { log: [] } })
+                    let _ = try_repeat(mut d, mut m, raw, top, m.starts[top].ends.len() - 1, node, at)
+                }
+            }
+            there += 1
+        }
+    }
+}
+
+/// `get_subexp_sub`.
+priv fn try_repeat(mut d: Dfa, mut m: Search, raw: [u8], top: u64, i: u64, node: i64, at: i64) -> bool {
+    let path: Path = std.mem.replace(mut m.starts[top].ends[i].path, Path { log: [] })
+    let end_node: i64 = m.starts[top].ends[i].node
+    let end: i64 = m.starts[top].ends[i].at
+    let ok: bool = arrives(mut d, mut m, raw, mut path, end_node, end, node, at, OP_OPEN_SUBEXP)
+    m.starts[top].ends[i].path = move path
+    if !ok { return false }
+    let from: i64 = m.starts[top].at
+    note_back(mut m, node, at, from, end)
+    reach(mut m, raw, at + end - from)
+    true
+}
+
+/// `find_subexp_node`.
+priv fn group_node(d: Dfa, nodes: [i64], group: i64, kind: u8) -> i64 {
+    for n in nodes {
+        let t: Token = d.nodes[n.to_u64()]
+        if t.kind == kind && t.idx == group { return n }
+    }
+    -1
+}
+
+pub fn Path.get(p: Path, at: i64) -> i64 { if at.to_u64() < p.log.len() { p.log[at.to_u64()] } else { -1i64 } }
+pub fn Path.put(mut p: Path, at: i64, state: i64) {
+    while p.log.len() <= at.to_u64() { p.log.push(-1) }
+    p.log[at.to_u64()] = state
+}
+
+/// `check_arrival`: whether `last` at `last_at` can be reached from `top` at `top_at`.
+priv fn arrives(mut d: Dfa, mut m: Search, raw: [u8], mut path: Path, top: i64, top_at: i64, last: i64, last_at: i64, kind: u8) -> bool {
+    let group: i64 = d.nodes[top.to_u64()].idx
+    // The way to a `\1` avoids the group it repeats, which is the one that ended.
+    let at: i64 = if path.next != 0 { path.next } else { top_at }
+    let context: u32 = m.input.context(d, raw, at - 1)
+    let nodes: Vec<i64> = []
+    let state: i64 = -1
+    if at == top_at {
+        nodes.push(top)
+        spread(d, mut nodes, group, kind)
+    } else {
+        state = path.get(at)
+        if state >= 0 && d.states[state.to_u64()].has_backref { nodes = d.states[state.to_u64()].nodes.clone() }
+    }
+    if at == top_at || (state >= 0 && d.states[state.to_u64()].has_backref) {
+        if nodes.len() > 0 { spread_backs(mut d, m, mut path, mut nodes, at, group, kind) }
+        state = d.state_in(nodes, context)
+        path.put(at, state)
+    }
+    let empty: i64 = 0
+    while at < last_at && empty <= m.longest {
+        nodes.clear()
+        let ahead: i64 = path.get(at + 1)
+        if ahead >= 0 { merge_nodes(mut nodes, d.states[ahead.to_u64()].nodes) }
+        if state >= 0 { add_next(mut d, m, raw, mut path, at, state.to_u64(), mut nodes) }
+        at += 1
+        if nodes.len() > 0 {
+            spread(d, mut nodes, group, kind)
+            spread_backs(mut d, m, mut path, mut nodes, at, group, kind)
+        }
+        state = d.state_in(nodes, m.input.context(d, raw, at - 1))
+        path.put(at, state)
+        empty = if state < 0 { empty + 1 } else { 0i64 }
+    }
+    path.next = at
+    let end: i64 = path.get(last_at)
+    end >= 0 && has_node(d.states[end.to_u64()].nodes, last)
+}
+
+/// `check_arrival_add_next_nodes`.
+priv fn add_next(mut d: Dfa, m: Search, raw: [u8], mut path: Path, at: i64, state: u64, mut nodes: Vec<i64>) {
+    for i in 0u64..d.states[state].eaters.len() {
+        let n: i64 = d.states[state].eaters[i]
+        let t: Token = d.nodes[n.to_u64()]
+        let next: i64 = d.nexts[n.to_u64()]
+        let size: i64 = 0
+        if t.accept_mb {
+            size = wide_size(d, n, m.input, raw, at)
+            if size > 1 {
+                let old: i64 = path.get(at + size)
+                let all: Vec<i64> = if old >= 0 { d.states[old.to_u64()].nodes.clone() } else { [] }
+                insert_node(mut all, next)
+                path.put(at + size, d.state_of(all))
+            }
+        }
+        if size > 0 || takes_byte(d, m, raw, t, at) { insert_node(mut nodes, next) }
+    }
+}
+
+/// `check_arrival_expand_ecl`: adds what can be reached without text, but not through the group's edge.
+priv fn spread(d: Dfa, mut nodes: Vec<i64>, group: i64, kind: u8) {
+    let all: Vec<i64> = []
+    for n in nodes {
+        if group_node(d, d.eclosures[n.to_u64()], group, kind) == -1 { merge_nodes(mut all, d.eclosures[n.to_u64()]) }
+        else { spread_from(d, mut all, n, group, kind) }
+    }
+    nodes = move all
+}
+
+priv fn spread_from(d: Dfa, mut all: Vec<i64>, from: i64, group: i64, kind: u8) {
+    let n: i64 = from
+    while !has_node_or_none(all, n) {
+        let t: Token = d.nodes[n.to_u64()]
+        if t.kind == kind && t.idx == group {
+            if kind == OP_CLOSE_SUBEXP { insert_node(mut all, n) }
+            return
+        }
+        insert_node(mut all, n)
+        let e: [i64] = d.edests[n.to_u64()]
+        if e.len == 0 { return }
+        if e.len == 2 { spread_from(d, mut all, e[1], group, kind) }
+        n = e[0]
+    }
+}
+
+priv fn has_node_or_none(set: [i64], x: i64) -> bool { set.len > 0 && has_node(set, x) }
+
+/// `expand_bkref_cache`.
+priv fn spread_backs(mut d: Dfa, m: Search, mut path: Path, mut nodes: Vec<i64>, at: i64, group: i64, kind: u8) {
+    let first: i64 = first_back(m.backs, at)
+    if first == -1 { return }
+    let k: u64 = first.to_u64()
+    loop {
+        let b: BackRef = m.backs[k]
+        if has_node(nodes, b.node) {
+            let to: i64 = at + b.to - b.from
+            if to == at {
+                let next: i64 = d.edests[b.node.to_u64()][0]
+                if !has_node(nodes, next) {
+                    let more: Vec<i64> = [next]
+                    spread(d, mut more, group, kind)
+                    merge_nodes(mut nodes, more)
+                    k = first.to_u64()
+                    continue
+                }
+            } else {
+                let next: i64 = d.nexts[b.node.to_u64()]
+                let old: i64 = path.get(to)
+                if old < 0 || !has_node(d.states[old.to_u64()].nodes, next) {
+                    let all: Vec<i64> = if old >= 0 { d.states[old.to_u64()].nodes.clone() } else { [] }
+                    insert_node(mut all, next)
+                    path.put(to, d.state_of(all))
+                }
+            }
+        }
+        if !b.more { break }
+        k += 1
+    }
+}

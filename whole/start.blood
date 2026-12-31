@@ -1,0 +1,262 @@
+/// The options, `--help` and `--version`. Ported from sed 4.9's `sed/sed.c`; what `getopt_long` says is glibc's.
+namespace whole
+
+// Whether an option takes a value: not, always, or only after `=`.
+priv const NO: u8 = 0
+priv const YES: u8 = 1
+priv const MAYBE: u8 = 2
+
+priv const LONG: [str; 18] = ["binary", "regexp-extended", "debug", "expression", "file", "in-place", "line-length", "null-data", "zero-terminated", "quiet", "posix", "silent", "sandbox", "separate", "unbuffered", "version", "help", "follow-symlinks"]
+priv const VALUES: [u8; 18] = [NO, NO, NO, YES, YES, MAYBE, YES, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO]
+/// The short option each is the same as, or one of our own.
+priv const LETTERS: [u8; 18] = ['b', 'r', 'D', 'e', 'f', 'i', 'l', 'z', 'z', 'n', 'p', 'n', 'S', 's', 'u', 'v', 'h', 'F']
+
+priv const HELP: str = " [OPTION]... {script-only-if-no-other-script} [input-file]...\n\n  -n, --quiet, --silent\n                 suppress automatic printing of pattern space\n      --debug\n                 annotate program execution\n  -e script, --expression=script\n                 add the script to the commands to be executed\n  -f script-file, --file=script-file\n                 add the contents of script-file to the commands to be executed\n  --follow-symlinks\n                 follow symlinks when processing in place\n  -i[SUFFIX], --in-place[=SUFFIX]\n                 edit files in place (makes backup if SUFFIX supplied)\n  -l N, --line-length=N\n                 specify the desired line-wrap length for the `l' command\n  --posix\n                 disable all GNU extensions.\n  -E, -r, --regexp-extended\n                 use extended regular expressions in the script\n                 (for portability use POSIX -E).\n  -s, --separate\n                 consider files as separate rather than as a single,\n                 continuous long stream.\n      --sandbox\n                 operate in sandbox mode (disable e/r/w commands).\n  -u, --unbuffered\n                 load minimal amounts of data from the input files and flush\n                 the output buffers more often\n  -z, --null-data\n                 separate lines by NUL characters\n      --help     display this help and exit\n      --version  output version information and exit\n\nIf no -e, --expression, -f, or --file option is given, then the first\nnon-option argument is taken as the sed script to interpret.  All\nremaining arguments are names of input files; if no input files are\nspecified, then the standard input is read.\n\n"
+
+priv const CONTACT: str = "GNU sed home page: <https://www.gnu.org/software/sed/>.\nGeneral help using GNU software: <https://www.gnu.org/gethelp/>.\n"
+priv const BUGS: str = "E-mail bug reports to: <bug-sed@gnu.org>.\n"
+
+/// What scripts look for to know which sed this is.
+priv const VERSION: str = " (GNU sed) 4.9\nPackaged by Debian\nCopyright (C) 2022 Free Software Foundation, Inc.\nLicense GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.\nThis is free software: you are free to change and redistribute it.\nThere is NO WARRANTY, to the extent permitted by law.\n\nWritten by Jay Fenlason, Tom Lord, Ken Pizzini,\nPaolo Bonzini, Jim Meyering, and Assaf Gordon.\n\nThis sed program was built with SELinux support.\n"
+
+/// `usage`.
+priv fn usage(mut f: Files, wrong: bool) needs { host.HostSys } fails { Stop } {
+    let b: std.bytes.Bytes = text("Usage: ")
+    b.push_bytes(f.me)
+    b.push_str(HELP)
+    b.push_str(CONTACT)
+    if wrong {
+        let _ = write_all(2, b)
+        f.close(0)?
+        fail Stop { code: EXIT_BAD_USAGE }
+    }
+    b.push_str(BUGS)
+    f.write(0, b)?
+    f.close(0)?
+    fail Stop { code: 0 }
+}
+
+priv fn version(mut f: Files) needs { host.HostSys } fails { Stop } {
+    let b: std.bytes.Bytes = text(f.me)
+    b.push_str(VERSION)
+    let on: bool = try { let _ = host.HostSys.access(b"/sys/fs/selinux/enforce\x00", 0i32)?; true } catch { std.os.Errno { .. } => false }
+    b.push_str(if on { "SELinux is enabled on this system.\n\n" } else { "SELinux is disabled on this system.\n\n" })
+    b.push_str(CONTACT)
+    b.push_str(BUGS)
+    f.write(0, b)?
+    f.close(0)?
+    fail Stop { code: 0 }
+}
+
+/// `atoi`.
+@overflow(wrap)
+priv fn number(s: [u8]) -> i32 {
+    let i: u64 = 0
+    while i < s.len && (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i += 1 }
+    let minus: bool = i < s.len && s[i] == '-'
+    if i < s.len && (s[i] == '-' || s[i] == '+') { i += 1 }
+    let n: i64 = 0
+    while i < s.len && s[i] >= '0' && s[i] <= '9' {
+        let d: i64 = (s[i] - '0').to_i64()
+        n = if n > (0x7fffffffffffffffi64 - d) / 10 { 0x7fffffffffffffffi64 } else { n * 10 + d }
+        i += 1
+    }
+    (if minus { 0i64 - n } else { n }).to_i32()
+}
+
+priv fn complain(mut f: Files, before: str, name: [u8], after: str) needs { host.HostSys } fails { Stop } {
+    let b: std.bytes.Bytes = text(before)
+    b.push_bytes(name)
+    b.push_str(after)
+    f.say(b)
+    usage(mut f, true)?
+}
+
+/// A long option by its whole name, or by a beginning that no other option has.
+priv fn long_named(mut f: Files, name: [u8]) -> u64 needs { host.HostSys } fails { Stop } {
+    let hits: Vec<u64> = []
+    let same: bool = true
+    for i in 0u64..18u64 {
+        if std.bytes.eq(name, LONG[i]) { return i }
+        if std.bytes.starts_with(LONG[i], name) {
+            if hits.len() > 0 && LETTERS[hits[0]] != LETTERS[i] { same = false }
+            hits.push(i)
+        }
+    }
+    if hits.len() == 0 { complain(mut f, "unrecognized option '--", name, "'")? }
+    if !same {
+        let rest: std.bytes.Bytes = text("' is ambiguous; possibilities:")
+        for i in hits { rest.push_str(" '--"); rest.push_str(LONG[i]); rest.push_str("'") }
+        let b: std.bytes.Bytes = text("option '--")
+        b.push_bytes(name)
+        b.push_bytes(rest)
+        f.say(b)
+        usage(mut f, true)?
+    }
+    hits[0]
+}
+
+/// Reads the script file `name` whole.
+priv fn load(mut f: Files, name: [u8], mut r: Reader) needs { host.HostSys } fails { Stop } {
+    let i: u64 = 0
+    if !std.bytes.eq(name, b"-") {
+        match f.open(name) {
+            .Ok(k) => i = k,
+            .Err(code) => f.panic(about("couldn't open file ", name, code))?,
+        }
+    }
+    r.seekable = try { let _ = host.HostSys.lseek(f.ins[i].fd, 0i64, 1i32)?; true } catch { std.os.Errno { .. } => false }
+    // GNU reads a script by characters, and a failed read is the end of it.
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    r.src.push_bytes(f.ins[i].buf.view_range(f.ins[i].at, f.ins[i].buf.len()))
+    loop {
+        let n: i64 = try { host.HostSys.read(f.ins[i].fd, mut buf.slice_mut(0u64, 4096u64), 4096u64)? } catch { std.os.Errno { code } => if code == 4 { continue } else { 0i64 } }
+        if n <= 0 { break }
+        r.src.push_bytes(buf.view_of()[0u64..n.to_u64()])
+    }
+    f.ins[i].buf.clear()
+    f.ins[i].at = 0
+    if i > 0 { f.close_in(i); f.ins.truncate(i) } else { f.ins[0].eof = true }
+}
+
+/// `compile_string` and `compile_file`.
+priv fn add_script(mut f: Files, mut o: Options, mut r: Reader, mut p: Program, mut expressions: u64, script: [u8], is_file: bool) needs { host.HostSys } fails { Stop } {
+    r.src.clear()
+    r.pos = 0
+    r.seekable = true
+    if is_file {
+        load(mut f, script, mut r)?
+        p.place = Place { file: .Some(text(script)), line: 1 }
+    } else {
+        r.src.push_bytes(script)
+        expressions += 1
+        p.place = Place { expression: expressions }
+    }
+    read_script(mut f, mut o, mut r, mut p)?
+    p.place.at = 0
+}
+
+priv fn set_option(mut f: Files, mut o: Options, letter: u8, value: Option<std.bytes.Bytes>) needs { host.HostSys } fails { Stop } {
+    match letter {
+        'n' => o.quiet = true,
+        'z' => o.end = 0,
+        'F' => o.follow_links = true,
+        'i' => {
+            o.separate = true
+            let wish: std.bytes.Bytes = std.bytes.Bytes.new()
+            if value is .Some(v) { if std.bytes.find_byte(v.view_of(), 0u64, v.len(), '*') >= v.len() { wish.push_byte('*') }; wish.push_bytes(v) } else { wish.push_byte('*') }
+            o.in_place = .Some(move wish)
+        },
+        'l' => if value is .Some(v) { o.wrap = number(v).to_i64() },
+        'p' => o.posix = .Basic,
+        'E' | 'r' => o.extended = true,
+        's' => o.separate = true,
+        'S' => o.sandbox = true,
+        'D' => o.debug = true,
+        'u' => o.unbuffered = true,
+        'v' => version(mut f)?,
+        'h' => usage(mut f, false)?,
+        _ => (),
+    }
+}
+
+/// `main`, from the options to the last file. `strict` and `columns` are `POSIXLY_CORRECT` and `COLS`.
+priv fn run_args(mut f: Files, args: Vec<std.bytes.Bytes>, utf8: bool, strict: bool, columns: [u8]) -> u8 needs { host.HostSys } fails { Stop } {
+    let o: Options = Options { utf8, strict_env: strict, posix: if strict { .Correct } else { .Extended } }
+    let wide: i64 = number(columns).to_i64()
+    if wide > 1 { o.wrap = wide - 1 }
+    let p: Program = Program { commands: [], regexes: [], substs: [], writes: [], reads: [], place: Place {} }
+    let r: Reader = Reader.new()
+    let names: Vec<std.bytes.Bytes> = []
+    let expressions: u64 = 0
+    let scripts: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a: [u8] = args[i].view_of()
+        i += 1
+        if a.len < 2 || a[0] != '-' {
+            names.push(text(a))
+            if strict { while i < args.len() { names.push(args[i].clone()); i += 1 } }
+            continue
+        }
+        if std.bytes.eq(a, b"--") {
+            while i < args.len() { names.push(args[i].clone()); i += 1 }
+            break
+        }
+        if a[1] == '-' {
+            let eq: u64 = std.bytes.find_byte(a, 2u64, a.len, '=')
+            let l: u64 = long_named(mut f, a[2u64..eq])?
+            let value: Option<std.bytes.Bytes> = if eq < a.len { .Some(text(a[eq + 1..a.len])) } else { .None }
+            if VALUES[l] == NO && value is .Some(_) { complain(mut f, "option '--", LONG[l], "' doesn't allow an argument")? }
+            if VALUES[l] == YES && value is .None {
+                if i >= args.len() { complain(mut f, "option '--", LONG[l], "' requires an argument")? }
+                value = .Some(args[i].clone())
+                i += 1
+            }
+            if LETTERS[l] == 'e' || LETTERS[l] == 'f' {
+                scripts = true
+                add_script(mut f, mut o, mut r, mut p, mut expressions, value ?? std.bytes.Bytes.new(), LETTERS[l] == 'f')?
+            } else { set_option(mut f, mut o, LETTERS[l], value)? }
+            continue
+        }
+        let k: u64 = 1
+        while k < a.len {
+            let c: u8 = a[k]
+            k += 1
+            if std.bytes.find_byte(b"bsnrzuEefliV", 0u64, 12u64, c) == 12 { complain(mut f, "invalid option -- '", [c], "'")? }
+            if !(c == 'e' || c == 'f' || c == 'l' || c == 'i' || c == 'V') { set_option(mut f, mut o, c, .None)?; continue }
+            let value: Option<std.bytes.Bytes> = if k < a.len { .Some(text(a[k..a.len])) } else { .None }
+            if value is .None && c != 'i' {
+                if i >= args.len() { complain(mut f, "option requires an argument -- '", [c], "'")? }
+                value = .Some(args[i].clone())
+                i += 1
+            }
+            if c == 'V' { usage(mut f, true)? }
+            if c == 'e' || c == 'f' {
+                scripts = true
+                add_script(mut f, mut o, mut r, mut p, mut expressions, value ?? std.bytes.Bytes.new(), c == 'f')?
+            } else { set_option(mut f, mut o, c, value)? }
+            break
+        }
+    }
+    let first: u64 = 0
+    if !scripts {
+        if names.len() == 0 { usage(mut f, true)? }
+        add_script(mut f, mut o, mut r, mut p, mut expressions, names[0], false)?
+        first = 1
+    }
+    finish_script(f, mut r, mut p)?
+    if o.debug { show_program(mut f, o, p)? }
+    if names.len() == first {
+        if o.in_place is .Some(_) { f.panic("no input files")? }
+        names.push(text("-"))
+    }
+    let run: Run = Run {
+        files: std.mem.replace(mut f, Files { outs: [], ins: [], me: std.bytes.Bytes.new(), half_made: std.bytes.Bytes.new() }),
+        o: move o, p: move p, names: move names, next_name: first, in_name: text("-"),
+        edited: Facts {}, line: Line.new(), hold: Line.new(), work: Line.new(), later: [], regs: [],
+    }
+    let end: Result<u8, u8> = try { .Ok(run_all(mut run)?) } catch { Stop { code } => .Err(code) }
+    f = std.mem.replace(mut run.files, Files { outs: [], ins: [], me: std.bytes.Bytes.new(), half_made: std.bytes.Bytes.new() })
+    if run.o.unbuffered { f.ins[0].at = f.ins[0].buf.len() }
+    match end { .Ok(code) => code, .Err(code) => fail Stop { code } }
+}
+
+/// What was already read of standard input, whether that was all of it, and what messages call it.
+pub struct Start { taken: std.bytes.Bytes, ended: bool, name: Vec<u8> }
+
+/// Nothing was read yet.
+pub fn Start.fresh() -> Start { Start { taken: std.bytes.Bytes.new(), ended: false, name: std.bytes.of_str("stdin") } }
+
+/// Runs sed with `args` and answers its exit status. `me` is the name it was called by.
+pub fn sed(args: Vec<std.bytes.Bytes>, move me: std.bytes.Bytes, utf8: bool, strict: bool, columns: [u8], move start: Start) -> u8 needs { host.HostSys } {
+    let f: Files = Files.new(move me)
+    let Start { taken, ended, name } = move start
+    f.ins[0].buf = move taken
+    f.ins[0].eof = ended
+    f.ins[0].name = text(name)
+    f.ins[0].kept = ended
+    let code: u8 = try { run_args(mut f, args, utf8, strict, columns)? } catch { Stop { code } => code }
+    f.leave()
+    code
+}

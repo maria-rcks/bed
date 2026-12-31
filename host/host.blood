@@ -1,0 +1,173 @@
+/// The system calls sed needs, and what it asks about files.
+namespace host
+
+pub extern service HostSys {
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
+    fn fcntl(fd: i32, cmd: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    fn isatty(fd: i32) -> i32 = "isatty";
+    fn geteuid() -> u32 = "geteuid";
+    fn fstat(fd: i32, @ptr mut into: [u8]) -> i32 fails { std.os.Errno } = "fstat";
+    fn lstat(@ptr path: [u8], @ptr mut into: [u8]) -> i32 fails { std.os.Errno } = "lstat";
+    fn mkostemp(@ptr mut template: [u8], flags: i32) -> i32 fails { std.os.Errno } = "mkostemp";
+    fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown";
+    fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
+    fn llistxattr(@ptr path: [u8], list: u64, size: u64) -> i64 fails { std.os.Errno } = "llistxattr";
+    fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink";
+    fn rename(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "rename";
+    fn renameat2(from_dir: i32, @ptr from: [u8], to_dir: i32, @ptr to: [u8], flags: u32) -> i32 fails { std.os.Errno } = "renameat2";
+    fn read(fd: i32, @ptr mut into: [u8], n: u64) -> i64 fails { std.os.Errno } = "read";
+    fn write(fd: i32, @ptr from: [u8], n: u64) -> i64 fails { std.os.Errno } = "write";
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2";
+    fn open(@ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "open";
+    fn open_mode(@ptr path: [u8], flags: i32, mode: u32) -> i32 fails { std.os.Errno } = "open";
+    fn run_shell(@ptr command: [u8]) -> i32 = "bt_shell";
+    fn umask(mask: u32) -> u32 = "umask";
+    fn readlink(@ptr path: [u8], @ptr mut into: [u8], n: u64) -> i64 fails { std.os.Errno } = "readlink";
+    fn fgetxattr(fd: i32, @ptr name: [u8], @ptr mut into: [u8], n: u64) -> i64 fails { std.os.Errno } = "fgetxattr";
+    fn fsetxattr(fd: i32, @ptr name: [u8], @ptr value: [u8], n: u64, flags: i32) -> i32 fails { std.os.Errno } = "fsetxattr";
+    fn fremovexattr(fd: i32, @ptr name: [u8]) -> i32 fails { std.os.Errno } = "fremovexattr";
+    fn pipe2(@ptr mut ends: [i32], flags: i32) -> i32 fails { std.os.Errno } = "pipe2";
+    fn fork() -> i32 fails { std.os.Errno } = "fork";
+    fn quit(code: i32) = "_exit";
+    fn waitpid(pid: i32, @ptr mut status: [i32], options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    fn access(@ptr path: [u8], how: i32) -> i32 fails { std.os.Errno } = "access";
+    fn signal(number: i32, handler: u64) -> u64 = "signal";
+    fn getrlimit(what: i32, @ptr mut into: [u64]) -> i32 fails { std.os.Errno } = "getrlimit";
+    /// What to say, with a zero byte at its end, and how to end when no memory is left. It must stay in place.
+    fn when_empty(@ptr said: [u8], code: i32) = "bt_when_empty";
+    /// The file to remove then; an empty path for none.
+    fn half_made(@ptr path: [u8]) = "bt_half_made";
+}
+
+/// What an edit has to know about a file, from Linux x86-64's `struct stat`.
+@derive(Copy, Eq)
+pub struct FileFacts { pub dev: u64, pub inode: u64, pub mode: u32, pub uid: u32, pub gid: u32 }
+
+priv fn facts_of(raw: [u8]) -> FileFacts {
+    FileFacts {
+        dev: std.bytes.load_u64_le(raw, 0u64),
+        inode: std.bytes.load_u64_le(raw, 8u64),
+        mode: std.bytes.load_u32_le(raw, 24u64),
+        uid: std.bytes.load_u32_le(raw, 28u64),
+        gid: std.bytes.load_u32_le(raw, 32u64),
+    }
+}
+
+pub fn facts_of_fd(fd: i32) -> FileFacts needs { HostSys } fails { std.os.Errno } {
+    let raw: [u8; 144] = [0u8; 144]
+    let _ = HostSys.fstat(fd, mut raw)?
+    facts_of(raw)
+}
+
+/// `path` with the zero byte C wants at its end. `std.ffi.CStr` needs an arena, which costs a dozen
+/// system calls for each path.
+priv fn c_text(path: str) -> std.bytes.Bytes fails { std.os.Errno } {
+    let raw: [u8] = path
+    if std.bytes.find_byte(raw, 0u64, raw.len, 0u8) < raw.len { fail std.os.Errno { code: 22i32 } }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len + 1u64)
+    out.push_bytes(raw)
+    out.push_byte(0u8)
+    out
+}
+
+/// Facts about `path` itself, not about what a link points to.
+pub fn facts_of_path(path: str) -> FileFacts needs { HostSys } fails { std.os.Errno } {
+    let raw: [u8; 144] = [0u8; 144]
+    let name: std.bytes.Bytes = c_text(path)?
+    let _ = HostSys.lstat(name.view_of(), mut raw)?
+    facts_of(raw)
+}
+
+/// Whether the file or folder carries extended attributes, such as an access list. True as well when
+/// that can't be found out, unless its file system has none.
+pub fn has_xattrs(path: str) -> bool needs { HostSys } {
+    try {
+        let name: std.bytes.Bytes = c_text(path)?
+        HostSys.llistxattr(name.view_of(), 0u64, 0u64)? > 0i64
+    } catch { std.os.Errno { code } => code != 95i32 }
+}
+
+pub fn remove(path: str) needs { HostSys } fails { std.os.Errno } {
+    let name: std.bytes.Bytes = c_text(path)?
+    let _ = HostSys.unlink(name.view_of())?
+}
+
+pub fn rename(from: str, to: str) needs { HostSys } fails { std.os.Errno } {
+    let a: std.bytes.Bytes = c_text(from)?
+    let b: std.bytes.Bytes = c_text(to)?
+    let _ = HostSys.rename(a.view_of(), b.view_of())?
+}
+
+/// Linux AT_FDCWD and RENAME_NOREPLACE. Never overwrite a name recreated during recovery.
+pub fn rename_if_absent(from: str, to: str) needs { HostSys } fails { std.os.Errno } {
+    let a: std.bytes.Bytes = c_text(from)?
+    let b: std.bytes.Bytes = c_text(to)?
+    let _ = HostSys.renameat2(-100i32, a.view_of(), -100i32, b.view_of(), 1u32)?
+}
+
+/// The name this process was called by, which GNU tools put in front of every message.
+/// `fallback` where the system can't say.
+pub fn called_as(fallback: str) -> std.bytes.Bytes needs { std.sys.Env } {
+    if std.os.argv0_bytes() is .Some(name) { if name.len() > 0u64 { return name.clone() } }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(fallback)
+    out
+}
+
+/// Whether file descriptor `fd` is open.
+pub fn fd_open(fd: i32) -> bool needs { HostSys } {
+    try { let _ = HostSys.fcntl(fd, 1i32)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Whether standard input can be read the usual way: open, not a folder, and not set to
+/// non-blocking, where a read fails instead of waiting.
+pub fn stdin_readable() -> bool needs { HostSys, std.sys.Fs } {
+    let flags: i32 = try { HostSys.fcntl(0i32, 3i32)? } catch { std.os.Errno { .. } => return false }
+    if (flags & 0o4000i32) != 0i32 { return false }
+    try {
+        !(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/proc/self/fd/0"))?.kind is .Dir)
+    } catch { std.sys.IoError { .. } => true }
+}
+
+/// Whether this process runs under ordinary conditions: reading and writing wait when they have to, a
+/// reader that leaves ends the program, and there is no tight limit on memory or the stack. Each program has its own
+/// ways when that isn't so.
+pub fn at_ease(reads: bool, writes: bool) -> bool needs { HostSys } {
+    for fd in [0i32, 1i32] {
+        if (fd == 0i32 && !reads) || (fd == 1i32 && !writes) { continue }
+        let flags: i32 = try { HostSys.fcntl(fd, 3i32)? } catch { std.os.Errno { .. } => return false }
+        if (flags & 0o4000i32) != 0i32 { return false }
+    }
+    let pipes: u64 = HostSys.signal(13i32, 0u64)
+    if pipes != 0u64 { let _ = HostSys.signal(13i32, pipes); return false }
+    let room: [u64; 2] = [0u64; 2]
+    // The data segment, the stack and the address space.
+    for (what, least) in [(2i32, 1_073_741_824u64), (3i32, 1_048_576u64), (9i32, 1_073_741_824u64)] {
+        let known: bool = try { let _ = HostSys.getrlimit(what, mut room)?; true } catch { std.os.Errno { .. } => false }
+        if !known || room[0] < least { return false }
+    }
+    true
+}
+
+/// Moves standard input back by `n` bytes. Answers false where that can't be done, as with a pipe.
+pub fn rewind_stdin(n: u64) -> bool needs { HostSys } {
+    try { let _ = HostSys.lseek(0i32, 0i64 - n.to_i64(), 1i32)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Makes the file `path` standard input. It stays the same open file from then on, whatever happens
+/// to its name.
+pub fn open_as_stdin(path: str) -> bool needs { HostSys } {
+    try {
+        let name: std.bytes.Bytes = c_text(path)?
+        let fd: i32 = HostSys.open(name.view_of(), 0i32)?
+        if fd != 0i32 {
+            let _ = HostSys.dup2(fd, 0i32)?
+            let _ = HostSys.close(fd)?
+        }
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// Becomes the shell with `command`, which ends in a zero byte. Returns only when that failed.
+pub fn exec_shell(command: [u8]) needs { HostSys } { let _ = HostSys.run_shell(command) }

@@ -1,0 +1,6 @@
+/// The system calls sed needs.
+Package {
+    name: "host"
+    src: "."
+    ffi: Ffi { symbols: ["lseek", "fcntl", "isatty", "fstat", "lstat", "mkostemp", "fchown", "fchmod", "llistxattr", "geteuid", "unlink", "rename", "renameat2", "read", "write", "close", "dup2", "open", "umask", "bt_shell", "readlink", "fgetxattr", "fsetxattr", "fremovexattr", "pipe2", "fork", "_exit", "waitpid", "access", "signal", "getrlimit", "bt_when_empty", "bt_half_made"] }
+}

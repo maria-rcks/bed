@@ -1,0 +1,361 @@
+/// What each group holds after a match, and which matches `\1` allows. Ported from glibc 2.41's
+/// `posix/regexec.c`: first the states that lead nowhere are sifted out, then one way through the rest is walked.
+namespace gnuregex
+
+/// Where a sifting began, and the `\1` it has to respect.
+pub struct Sift { node: i64, at: i64, limits: Vec<i64> }
+
+/// `prune_impossible_nodes`. False when no match is left.
+priv fn prune(mut d: Dfa, mut m: Search, raw: [u8]) -> bool {
+    let last: i64 = m.last
+    let halt: i64 = m.last_node
+    let sifted: Vec<i64> = Vec.filled((last + 1).to_u64(), -1i64)
+    if d.nbackref > 0 {
+        loop {
+            let limited: Vec<i64> = Vec.filled((m.last + 1).to_u64(), -1i64)
+            sift(mut d, mut m, raw, mut sifted, mut limited, true, Sift { node: halt, at: last, limits: [] })
+            if sifted[0] >= 0 || limited[0] >= 0 {
+                merge_logs(mut d, mut sifted, limited, last + 1)
+                break
+            }
+            loop {
+                last -= 1
+                if last < 0 { return false }
+                let s: i64 = m.log[last.to_u64()]
+                if s >= 0 && d.states[s.to_u64()].halt { break }
+            }
+            halt = halt_node(d, m, raw, m.log[last.to_u64()], last)
+        }
+    } else {
+        let none: Vec<i64> = []
+        sift(mut d, mut m, raw, mut sifted, mut none, false, Sift { node: halt, at: last, limits: [] })
+        if sifted[0] < 0 { return false }
+    }
+    m.log = move sifted
+    m.last_node = halt
+    m.last = last
+    true
+}
+
+priv fn log_has(d: Dfa, log: [i64], at: i64, node: i64) -> bool {
+    let k: u64 = at.to_u64()
+    k < log.len && log[k] >= 0 && has_node(d.states[log[k].to_u64()].nodes, node)
+}
+
+/// `merge_state_array`.
+priv fn merge_logs(mut d: Dfa, mut to: Vec<i64>, from: [i64], count: i64) {
+    for i in 0u64..count.to_u64() {
+        if to[i] < 0 { to[i] = from[i] }
+        else if from[i] >= 0 {
+            let nodes: Vec<i64> = union_of(d.states[to[i].to_u64()].nodes, d.states[from[i].to_u64()].nodes)
+            to[i] = d.state_of(nodes)
+        }
+    }
+}
+
+/// `sift_states_backward`: keeps only the nodes from which the end can be reached.
+priv fn sift(mut d: Dfa, mut m: Search, raw: [u8], mut sifted: Vec<i64>, mut limited: Vec<i64>, limiting: bool, c: Sift) {
+    let empty: i64 = 0
+    let at: i64 = c.at
+    let to: Vec<i64> = [c.node]
+    sift_place(mut d, mut m, raw, mut sifted, mut limited, limiting, c, at, mut to)
+    while at > 0 {
+        empty = if sifted[at.to_u64()] < 0 { empty + 1 } else { 0i64 }
+        if empty > m.longest {
+            for i in 0u64..at.to_u64() { sifted[i] = -1 }
+            return
+        }
+        to.clear()
+        at -= 1
+        if m.log[at.to_u64()] >= 0 {
+            let state: u64 = m.log[at.to_u64()].to_u64()
+            for i in 0u64..d.states[state].eaters.len() {
+                let n: i64 = d.states[state].eaters[i]
+                let t: Token = d.nodes[n.to_u64()]
+                let next: i64 = d.nexts[n.to_u64()]
+                let size: i64 = 0
+                if t.accept_mb || t.kind == OP_UTF8_PERIOD {
+                    size = if t.accept_mb { wide_size(d, n, m.input, raw, at) } else { 0i64 }
+                    if size > 0 && at + size <= c.at && !log_has(d, sifted, at + size, next) { size = 0 }
+                }
+                if size == 0 && takes_byte(d, m, raw, t, at) && log_has(d, sifted, at + 1, next) { size = 1 }
+                if size == 0 { continue }
+                if c.limits.len() > 0 && crosses_limit(d, mut m, c.limits, next, at + size, n, at) { continue }
+                insert_node(mut to, n)
+            }
+        }
+        sift_place(mut d, mut m, raw, mut sifted, mut limited, limiting, c, at, mut to)
+    }
+}
+
+/// `update_cur_sifted_state`.
+priv fn sift_place(mut d: Dfa, mut m: Search, raw: [u8], mut sifted: Vec<i64>, mut limited: Vec<i64>, limiting: bool, c: Sift, at: i64, mut to: Vec<i64>) {
+    let k: u64 = at.to_u64()
+    let state: i64 = m.log[k]
+    if to.len() == 0 { sifted[k] = -1 } else {
+        if state >= 0 {
+            add_sources(mut d, mut to, state.to_u64())
+            if c.limits.len() > 0 {
+                let candidates: Vec<i64> = d.states[state.to_u64()].nodes.clone()
+                keep_limits(d, mut to, candidates, c.limits, m.backs, at)
+            }
+        }
+        sifted[k] = d.state_of(to)
+    }
+    if state >= 0 && d.states[state.to_u64()].has_backref { sift_backs(mut d, mut m, raw, mut sifted, mut limited, limiting, c, at, state.to_u64()) }
+}
+
+/// `add_epsilon_src_nodes`.
+priv fn add_sources(mut d: Dfa, mut to: Vec<i64>, state: u64) {
+    let of: i64 = d.state_of(to)
+    if of < 0 { return }
+    let s: u64 = of.to_u64()
+    if !d.states[s].has_inveclosure {
+        let all: Vec<i64> = []
+        for n in to { merge_nodes(mut all, d.inveclosures[n.to_u64()]) }
+        d.states[s].inveclosure = move all
+        d.states[s].has_inveclosure = true
+    }
+    add_common(mut to, d.states[state].nodes, d.states[s].inveclosure)
+}
+
+/// `sub_epsilon_src_nodes`.
+priv fn drop_sources(d: Dfa, node: i64, mut to: Vec<i64>, candidates: [i64]) {
+    let before: [i64] = d.inveclosures[node.to_u64()]
+    let kept: Vec<i64> = []
+    for n in before {
+        if n == node || !is_epsilon(d.nodes[n.to_u64()].kind) { continue }
+        let e: [i64] = d.edests[n.to_u64()]
+        let a: i64 = e[0]
+        let b: i64 = if e.len > 1 { e[1] } else { -1i64 }
+        if (!has_node(before, a) && has_node(to, a)) || (b > 0 && !has_node(before, b) && has_node(to, b)) { add_common(mut kept, candidates, d.inveclosures[n.to_u64()]) }
+    }
+    for n in before { if !has_node(kept, n) { drop_node(mut to, n) } }
+}
+
+/// `check_dst_limits`: whether going from one node to the other enters or leaves what a `\1` repeats.
+priv fn crosses_limit(d: Dfa, mut m: Search, limits: [i64], to: i64, to_at: i64, from: i64, from_at: i64) -> bool {
+    let to_ref: i64 = first_back(m.backs, to_at)
+    let from_ref: i64 = first_back(m.backs, from_at)
+    for l in limits {
+        let group: i64 = d.nodes[m.backs[l.to_u64()].node.to_u64()].idx
+        if side_of(d, mut m, l, group, to, to_at, to_ref) != side_of(d, mut m, l, group, from, from_at, from_ref) { return true }
+    }
+    false
+}
+
+/// `check_dst_limits_calc_pos`: before, in, or after the group.
+priv fn side_of(d: Dfa, mut m: Search, limit: i64, group: i64, node: i64, at: i64, back: i64) -> i64 {
+    let b: BackRef = m.backs[limit.to_u64()]
+    if at < b.from { return -1 }
+    if b.to < at { return 1 }
+    let edges: u32 = (if at == b.from { 1u32 } else { 0u32 }) | (if at == b.to { 2u32 } else { 0u32 })
+    if edges == 0 { return 0 }
+    side_at_edge(d, mut m, edges, group, node, back)
+}
+
+priv fn side_at_edge(d: Dfa, mut m: Search, edges: u32, group: i64, from: i64, back: i64) -> i64 {
+    for n in d.eclosures[from.to_u64()] {
+        let t: Token = d.nodes[n.to_u64()]
+        if t.kind == OP_BACK_REF {
+            if back == -1 { continue }
+            let k: u64 = back.to_u64()
+            loop {
+                let b: BackRef = m.backs[k]
+                if b.node == n && !(group < 64 && (b.reach & (1u64 << group.to_u64())) == 0) {
+                    let to: i64 = d.edests[n.to_u64()][0]
+                    if to == from { return if (edges & 1) != 0 { -1i64 } else { 0i64 } }
+                    let side: i64 = side_at_edge(d, mut m, edges, group, to, back)
+                    if side == -1 { return -1 }
+                    if side == 0 && (edges & 2) != 0 { return 0 }
+                    if group < 64 { m.backs[k].reach &= EVERY ^ (1u64 << group.to_u64()) }
+                }
+                if !b.more { break }
+                k += 1
+            }
+        } else if t.kind == OP_OPEN_SUBEXP { if (edges & 1) != 0 && group == t.idx { return -1 } }
+        else if t.kind == OP_CLOSE_SUBEXP { if (edges & 2) != 0 && group == t.idx { return 0 } }
+    }
+    if (edges & 2) != 0 { 1i64 } else { 0i64 }
+}
+
+/// `check_subexp_limits`.
+priv fn keep_limits(d: Dfa, mut to: Vec<i64>, candidates: [i64], limits: [i64], backs: [BackRef], at: i64) {
+    for l in limits {
+        let b: BackRef = backs[l.to_u64()]
+        if at <= b.from || b.at < at { continue }
+        let group: i64 = d.nodes[b.node.to_u64()].idx
+        if b.to == at {
+            let open: i64 = -1
+            let close: i64 = -1
+            for n in to {
+                let t: Token = d.nodes[n.to_u64()]
+                if t.kind == OP_OPEN_SUBEXP && t.idx == group { open = n } else if t.kind == OP_CLOSE_SUBEXP && t.idx == group { close = n }
+            }
+            if open >= 0 { drop_sources(d, open, mut to, candidates) }
+            if close >= 0 {
+                let i: u64 = 0
+                while i < to.len() {
+                    let n: i64 = to[i]
+                    if !has_node(d.inveclosures[n.to_u64()], close) && !has_node(d.eclosures[n.to_u64()], close) {
+                        let had: u64 = to.len()
+                        drop_sources(d, n, mut to, candidates)
+                        if to.len() == had { i += 1 }
+                    } else { i += 1 }
+                }
+            }
+        } else {
+            let i: u64 = 0
+            while i < to.len() {
+                let n: i64 = to[i]
+                let t: Token = d.nodes[n.to_u64()]
+                if (t.kind == OP_CLOSE_SUBEXP || t.kind == OP_OPEN_SUBEXP) && t.idx == group { drop_sources(d, n, mut to, candidates) }
+                i += 1
+            }
+        }
+    }
+}
+
+/// `sift_states_bkref`.
+priv fn sift_backs(mut d: Dfa, mut m: Search, raw: [u8], mut sifted: Vec<i64>, mut limited: Vec<i64>, limiting: bool, c: Sift, at: i64, state: u64) {
+    let first: i64 = first_back(m.backs, at)
+    if first == -1 { return }
+    let inner: Sift = Sift { node: 0, at, limits: c.limits.clone() }
+    for i in 0u64..d.states[state].nodes.len() {
+        let n: i64 = d.states[state].nodes[i]
+        if (n == c.node && at == c.at) || d.nodes[n.to_u64()].kind != OP_BACK_REF { continue }
+        let k: i64 = first
+        loop {
+            let b: BackRef = m.backs[k.to_u64()]
+            if b.node == n {
+                let size: i64 = b.to - b.from
+                let to_at: i64 = at + size
+                let to: i64 = if size > 0 { d.nexts[n.to_u64()] } else { d.edests[n.to_u64()][0] }
+                if to_at <= c.at && log_has(d, sifted, to_at, to) && !crosses_limit(d, mut m, c.limits, n, at, to, to_at) {
+                    inner.node = n
+                    insert_node(mut inner.limits, k)
+                    let keep: i64 = sifted[at.to_u64()]
+                    sift(mut d, mut m, raw, mut sifted, mut limited, limiting, inner)
+                    if limiting { merge_logs(mut d, mut limited, sifted, at + 1) }
+                    sifted[at.to_u64()] = keep
+                    drop_node(mut inner.limits, k)
+                }
+            }
+            if !m.backs[k.to_u64()].more { break }
+            k += 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// One way through
+// ---------------------------------------------------------------------------------------------------------
+
+/// Another way that could have been taken.
+pub struct Fork { at: i64, node: i64, regs: Vec<i64>, before: Vec<i64>, via: Vec<i64> }
+
+pub struct Walk { forks: Vec<Fork>, forking: bool, at: i64, regs: Vec<i64>, before: Vec<i64>, via: Vec<i64> }
+
+/// `pop_fail_stack`.
+pub fn Walk.back(mut w: Walk) -> i64 {
+    match w.forks.try_pop() {
+        .Some(f) => {
+            let Fork { at, node, regs, before, via } = move f
+            w.at = at
+            w.regs = move regs
+            w.before = move before
+            w.via = move via
+            node
+        },
+        .None => -1i64,
+    }
+}
+
+/// `set_regs`: writes the bounds of `count` groups, the whole match first, to `regs`.
+priv fn fill_groups(d: Dfa, m: Search, raw: [u8], count: i64, mut regs: Vec<i64>) -> bool {
+    let w: Walk = Walk { forks: [], forking: d.plural && d.nbackref > 0, at: 0, regs: regs.clone(), before: regs.clone(), via: [] }
+    let node: i64 = d.init_node
+    while w.at <= w.regs[1] {
+        note_group(d, mut w, node, count)
+        if (w.at == w.regs[1] && node == m.last_node) || (w.forking && has_node(w.via, node)) {
+            node = -1
+            if w.forking {
+                for r in 0u64..count.to_u64() {
+                    if w.regs[2 * r] > -1 && w.regs[2 * r + 1] == -1 {
+                        node = w.back()
+                        break
+                    }
+                }
+            }
+            if node < 0 { break }
+        }
+        node = step(d, m, raw, mut w, node, count)
+        if node < 0 {
+            node = w.back()
+            if node < 0 { return false }
+        }
+    }
+    regs = w.regs.clone()
+    true
+}
+
+/// `update_regs`.
+priv fn note_group(d: Dfa, mut w: Walk, node: i64, count: i64) {
+    let t: Token = d.nodes[node.to_u64()]
+    if t.kind != OP_OPEN_SUBEXP && t.kind != OP_CLOSE_SUBEXP { return }
+    let r: i64 = t.idx + 1
+    if r >= count { return }
+    let k: u64 = 2 * r.to_u64()
+    if t.kind == OP_OPEN_SUBEXP {
+        w.regs[k] = w.at
+        w.regs[k + 1] = -1
+    } else if w.regs[k] < w.at {
+        w.regs[k + 1] = w.at
+        w.before = w.regs.clone()
+    } else if t.opt_subexp && w.before[k] != -1 { w.regs = w.before.clone() }
+    else { w.regs[k + 1] = w.at }
+}
+
+/// `proceed_next_node`: the node after `node` on the way, or -1.
+priv fn step(d: Dfa, m: Search, raw: [u8], mut w: Walk, node: i64, count: i64) -> i64 {
+    let n: u64 = node.to_u64()
+    let t: Token = d.nodes[n]
+    if is_epsilon(t.kind) {
+        if !has_node(w.via, node) { insert_node(mut w.via, node) }
+        let to: i64 = -1
+        for e in d.edests[n] {
+            if !log_has(d, m.log, w.at, e) { continue }
+            if to == -1 { to = e; continue }
+            // Not round and round, as in `(a*)*`.
+            if has_node(w.via, to) { return e }
+            if w.forking { w.forks.push(Fork { at: w.at, node: e, regs: w.regs.clone(), before: w.before.clone(), via: w.via.clone() }) }
+            break
+        }
+        return to
+    }
+    let size: i64 = 0
+    if t.accept_mb { size = wide_size(d, node, m.input, raw, w.at) }
+    else if t.kind == OP_BACK_REF {
+        let r: i64 = t.idx + 1
+        let k: u64 = 2 * r.to_u64()
+        if r < count { size = w.regs[k + 1] - w.regs[k] }
+        if w.forking {
+            if r >= count || w.regs[k] == -1 || w.regs[k + 1] == -1 { return -1 }
+            if size != 0 {
+                if m.input.valid_len - w.at < size { return -1 }
+                for i in 0i64..size { if m.input.at(raw, w.regs[k] + i) != m.input.at(raw, w.at + i) { return -1 } }
+            }
+        }
+        if size == 0 {
+            insert_node(mut w.via, node)
+            let to: i64 = d.edests[n][0]
+            if log_has(d, m.log, w.at, to) { return to }
+        }
+    }
+    if size == 0 && !takes_byte(d, m, raw, t, w.at) { return -1 }
+    let to: i64 = d.nexts[n]
+    w.at += if size == 0 { 1i64 } else { size }
+    if w.forking && (w.at > m.last || !log_has(d, m.log, w.at, to)) { return -1 }
+    w.via.clear()
+    to
+}

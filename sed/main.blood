@@ -1,5 +1,4 @@
-/// `sed`: answers the calls it has proven equal to the original and becomes the original for the
-/// rest. This file parses the options and picks the whole-buffer plan or the instruction loop.
+/// `sed`: answers the calls the fast path is certain about, and leaves the rest to `whole`. This file parses the options and picks the whole-buffer plan or the instruction loop.
 namespace sed
 
 /// The one release fact: `--version` reads it.
@@ -228,14 +227,14 @@ priv fn read_script_source(path: str) -> std.bytes.Bytes needs { std.sys.Fs, std
         return try {
             std.sys.Stdio.read_all_bytes(std.u64.MAX)?
         } catch {
-            std.sys.IoError { kind, .. } => fail make_error_code("couldn't read standard input: ${original.words_for(kind)}", 4u8),
+            std.sys.IoError { kind, .. } => fail make_error_code("couldn't read standard input: ${host.words_for(kind)}", 4u8),
         }
     }
     let data: std.bytes.Bytes = std.bytes.Bytes.new()
     try {
         std.sys.Fs.read_into(path, mut data)?
     } catch {
-        std.sys.IoError { kind, .. } => fail make_error_code("couldn't open file $path: ${original.words_for(kind)}", 4u8),
+        std.sys.IoError { kind, .. } => fail make_error_code("couldn't open file $path: ${host.words_for(kind)}", 4u8),
     }
     data
 }
@@ -314,24 +313,25 @@ pub layer SystemSedHost: SedHost needs { std.sys.Fs, std.sys.Stdio, std.os.Libc 
     }
 }
 
-/// A call this program answers: its options and its parsed script.
+/// A call the fast path answers: its options and its parsed script.
 priv struct Covered {
     priv cfg: CliConfig,
     priv prog: Program,
 }
 
-/// The parsed call when this program answers it, or `.None` for the original. Reads no input and
-/// writes nothing, so the original can still start from scratch.
-priv fn plan_call(args: Vec<std.bytes.Bytes>) -> Option<Covered> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, original.HostSys } {
+/// The parsed call when the fast path answers it, or `.None` for `whole`. Reads no input and writes nothing,
+/// so that one can still start from scratch.
+priv fn plan_call(args: Vec<std.bytes.Bytes>) -> Option<Covered> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.HostSys } {
     if !(std.os.target() is .Linux) { return .None }
     if std.sys.Env.var("POSIXLY_CORRECT") is .Some(_) { return .None }
     let mode: CharMode = char_mode()
-    if mode is .Unknown || !original.fd_open(1i32) || !original.at_ease(false, true) { return .None }
+    if mode is .Unknown || !host.fd_open(1i32) || !host.at_ease(false, true) { return .None }
     let parsed: Option<Covered> = try {
         let outcome: CliOutcome = parse_cli_raw(args, false)?
         if !(outcome.kind is .Run) { return .None }
         let CliOutcome { cfg, .. } = move outcome
-        if !options_covered(cfg) { return .None }
+        // To GNU sed these count from where they stand, not for the scripts before them.
+        if !options_covered(cfg) || late_option(args) { return .None }
         // A single unbuffered input has no file boundary to check.
         if cfg.buffering is .Unbuffered && cfg.files.len() <= 1u64 { cfg.mode = .Combined }
         cfg.utf8 = mode is .Utf8
@@ -345,28 +345,39 @@ priv fn plan_call(args: Vec<std.bytes.Bytes>) -> Option<Covered> needs { std.sys
     } catch { SedError { .. } => .None }
     let .Some(call) = move parsed else { return .None }
     call.prog.guard = guard_for(call.prog, call.cfg, mode)
-    // Nobody could go on half way then, so the whole input is looked at before the first byte goes out.
-    if !(call.prog.guard is .None) && !original.is_there("sed", "BLOOD_SED_ORIGINAL") { call.prog.guard = .None }
     if !commands_covered(call.prog) || !inputs_covered(call.prog, call.cfg, mode) || !edits_covered(call.prog, call.cfg) { return .None }
     // Only the instruction loop controls read-ahead for `q` and `-u`.
     if has_quit(call.prog) || call.cfg.buffering is .Unbuffered { call.prog.fast_plan = .None };
     .Some(move call)
 }
 
+/// Whether an option that changes how scripts are read may come after one.
+priv fn late_option(args: Vec<std.bytes.Bytes>) -> bool {
+    let script: bool = false
+    for a in args {
+        if std.bytes.eq(a, b"--") { return false }
+        if a.len() < 2 || a.byte(0u64) != '-' { continue }
+        if script && !std.bytes.eq(a, b"-n") && !std.bytes.eq(a, b"-e") && !std.bytes.eq(a, b"-i") && !std.bytes.eq(a, b"-s") { return true }
+        if std.bytes.starts_with(a, b"--exp") { script = true }
+        else if a.byte(1u64) != '-' && std.bytes.find_byte(a.view_of(), 1u64, a.len(), 'e') < a.len() { script = true }
+    }
+    false
+}
+
 /// Runs a covered call and answers its exit status.
-priv fn run_call(move call: Covered) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, SedHost, std.os.Libc, original.HostSys } {
+priv fn run_call(move call: Covered) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, SedHost, std.os.Libc, host.HostSys } {
     if call.cfg.in_place is .Some(suffix) {
         return try { edit_all(call.prog, call.cfg, suffix)? } catch { e => complain(e) }
     }
     if !(call.prog.guard is .None) && call.cfg.files.len() == 1u64 && call.cfg.files[0] != "-" {
-        // The original may have to go on in this very file, so it is opened once, as standard input.
-        if !original.open_as_stdin(call.cfg.files[0]) { return original.run("sed", "BLOOD_SED_ORIGINAL", std.os.args_bytes()) }
+        // `whole` may have to go on in this very file, so it is opened once, as standard input.
+        if !host.open_as_stdin(call.cfg.files[0]) { return run_whole(std.os.args_bytes(), whole.Start.fresh()) }
         call.cfg.input_name = call.cfg.files[0].clone()
         call.cfg.files = []
     }
     let out: OutWriter = OutWriter.stdout(call.cfg.buffering)
-    let seekable: bool = try { let _ = original.HostSys.lseek(1i32, 0i64, 1i32)?; true } catch { std.os.Errno { .. } => false }
-    out.pace = if seekable { .Bulk } else if original.HostSys.isatty(1i32) == 1i32 { .Terminal } else { .Blocks }
+    let seekable: bool = try { let _ = host.HostSys.lseek(1i32, 0i64, 1i32)?; true } catch { std.os.Errno { .. } => false }
+    out.pace = if seekable { .Bulk } else if host.HostSys.isatty(1i32) == 1i32 { .Terminal } else { .Blocks }
     let res: Result<StreamResult, SedError> = try {
         .Ok(run_single_stream(call.prog, call.cfg, call.cfg.files.view_of(), mut out)?)
     } catch { e => .Err(e) }
@@ -381,12 +392,12 @@ priv fn run_call(move call: Covered) -> u8 needs { std.sys.Env, std.sys.Fs, std.
         }
     }
     out.close_quiet()
-    if res is .Ok(_) { if move left is .Some(rest) { return finish_with_original(call.cfg, move rest) } }
+    if res is .Ok(_) { if move left is .Some(rest) { return finish_whole(call.cfg, move rest) } }
     match res {
         .Ok(sr) => {
             if sr.unread > 0u64 {
                 // A pipe can't take bytes back, and GNU sed doesn't mind either.
-                let _ = try original.HostSys.lseek(0i32, 0i64 - sr.unread.to_i64(), 1i32)
+                let _ = try host.HostSys.lseek(0i32, 0i64 - sr.unread.to_i64(), 1i32)
             }
             sr.code
         },
@@ -397,20 +408,19 @@ priv fn run_call(move call: Covered) -> u8 needs { std.sys.Env, std.sys.Fs, std.
 /// Prints an error the way GNU sed does and answers its exit status.
 priv fn complain(e: SedError) -> u8 needs { std.sys.Env, std.sys.Stdio } {
     if e.msg.len() == 0u64 { return e.code }
-    let line: std.bytes.Bytes = original.called_as("sed")
+    let line: std.bytes.Bytes = host.called_as("sed")
     line.push_str(": ${e.msg}\n")
     let _ = try std.sys.Stdio.write_err_bytes(line.view_of())
     e.code
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, original.HostSys } {
-        original.HostSys.when_empty(b"sed: memory exhausted\n\x00", 1i32)
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, host.HostSys } {
+        host.HostSys.when_empty(b"sed: memory exhausted\n\x00", 1i32)
         let args: Vec<std.bytes.Bytes> = std.os.args_bytes()
-        if original.switched_off() { return original.run("sed", "BLOOD_SED_ORIGINAL", args) }
         match move plan_call(args) {
             .Some(call) => provide { SystemSedHost } { run_call(move call) },
-            .None => original.run("sed", "BLOOD_SED_ORIGINAL", args),
+            .None => run_whole(args, whole.Start.fresh()),
         }
     }
 }

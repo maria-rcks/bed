@@ -1,0 +1,140 @@
+/// The options, and a script as it was read. The names follow GNU sed's `sed.h`.
+namespace whole
+
+@derive(Copy, Eq)
+pub enum Posix {
+    /// With all of GNU's extensions.
+    Extended
+    /// `POSIXLY_CORRECT` is set.
+    Correct
+    /// `--posix`
+    Basic
+}
+
+pub struct Options {
+    extended: bool = false
+    /// What a line ends with.
+    end: u8 = 10
+    unbuffered: bool = false
+    quiet: bool = false
+    separate: bool = false
+    follow_links: bool = false
+    sandbox: bool = false
+    debug: bool = false
+    /// The backup's name, with `*` for the file's. `.None` when files aren't edited.
+    in_place: Option<std.bytes.Bytes> = .None
+    posix: Posix = .Extended
+    /// The length of a line of `l`.
+    wrap: i64 = 70
+    utf8: bool = false
+    /// `POSIXLY_CORRECT` is set, whatever `--posix` made of it.
+    strict_env: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum AddrKind { Null, Regex, Num, Mod, Step, StepMod, Last }
+
+@derive(Copy)
+pub struct Addr {
+    kind: AddrKind = .Null
+    n: u64 = 0
+    step: u64 = 0
+    /// The pattern, or -1 for the last one used.
+    regex: i64 = -1
+}
+
+@derive(Copy, Eq)
+pub enum Range { Inactive, Active, Closed }
+
+// How the text of a replacement changes case.
+pub const ASIS: u8 = 0
+pub const UPPERCASE: u8 = 1
+pub const LOWERCASE: u8 = 2
+pub const UPPERCASE_FIRST: u8 = 4
+pub const LOWERCASE_FIRST: u8 = 8
+pub const MODIFIERS: u8 = 12
+
+/// Text, and then a group or -1.
+pub struct Part { prefix: std.bytes.Bytes, group: i64 = -1, kind: u8 = 0 }
+
+pub struct Subst {
+    regex: i64 = -1
+    parts: Vec<Part>
+    global: bool = false
+    /// 1 to print before the result is run, 2 after.
+    print: u8 = 0
+    eval: bool = false
+    number: u64 = 0
+    /// The `w` file, or -1.
+    out: i64 = -1
+    max_group: i64 = 0
+}
+
+pub struct Command {
+    a1: Option<Addr> = .None
+    a2: Option<Addr> = .None
+    range: Range = .Inactive
+    bang: bool = false
+    cmd: u8
+    /// For `a`, `i`, `c` and `e`. `.None` is not the same as empty.
+    text: Option<std.bytes.Bytes> = .None
+    /// For `l`, `q` and `Q`, or -1.
+    number: i32 = -1
+    jump: u64 = 0
+    /// For `r`, and the label of `:`.
+    name: std.bytes.Bytes
+    /// `0r` puts its file first.
+    append: bool = true
+    /// The place of the `s`, `w` or `R` in its list.
+    which: i64 = -1
+    /// For `y`, from and to in turn.
+    pairs: Vec<std.bytes.Bytes>
+}
+
+/// A file a script writes or reads. `file` is its place among the streams, or -1 when it couldn't be opened.
+pub struct Target {
+    name: std.bytes.Bytes
+    file: i64
+    /// The last line went out without its end.
+    missing_newline: bool = false
+    /// One of `/dev/stdin`, `/dev/stdout` and `/dev/stderr`.
+    special: bool = false
+}
+
+/// Where in which script an error is.
+pub struct Place {
+    file: Option<std.bytes.Bytes> = .None
+    line: u64 = 0
+    /// The number of the `-e`.
+    expression: u64 = 0
+    at: u64 = 0
+}
+
+pub struct Program {
+    commands: Vec<Command>
+    regexes: Vec<Regex>
+    substs: Vec<Subst>
+    writes: Vec<Target>
+    reads: Vec<Target>
+    place: Place
+}
+
+/// `bad_prog`.
+pub fn refuse(f: Files, p: Place, why: [u8]) needs { host.HostSys } fails { Stop } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    if p.file is .Some(name) {
+        b.push_str("file ")
+        b.push_bytes(name)
+        b.push_str(" line ")
+        b.push_u64(p.line)
+    } else {
+        b.push_str("-e expression #")
+        b.push_u64(p.expression)
+        b.push_str(", char ")
+        b.push_u64(p.at)
+    }
+    b.push_str(": ")
+    b.push_bytes(why)
+    f.say(b)
+    fail Stop { code: EXIT_BAD_USAGE }
+}

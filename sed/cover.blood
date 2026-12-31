@@ -1,8 +1,8 @@
-/// Which calls this `sed` answers itself. Everything else becomes the original `sed`, before any
-/// input is read or output written, so a refusal costs one `execv` and is never visible.
+/// Which calls the fast path answers. Everything else goes to `whole`, before any input is read or output
+/// written.
 namespace sed
 
-/// How the original would read bytes as characters, from `LC_ALL`, `LC_CTYPE` and `LANG`.
+/// How GNU sed would read bytes as characters, from `LC_ALL`, `LC_CTYPE` and `LANG`.
 @derive(Eq, Copy)
 pub enum CharMode { Bytes, Utf8, Unknown }
 
@@ -338,10 +338,10 @@ priv fn last_pattern_known(prog: Program) -> bool {
 }
 
 /// Whether the parsed script uses only commands proven equal. Anything that writes a file, runs
-/// a program or reads a second file goes to the original.
+/// a program or reads a second file goes to `whole`.
 priv fn commands_covered(prog: Program) -> bool {
     if prog.write_files.len() > 0u64 || prog.read_files.len() > 0u64 || prog.read_line_files.len() > 0u64 { return false }
-    if prog.needs_original || !last_pattern_known(prog) { return false }
+    if prog.uncertain || !last_pattern_known(prog) { return false }
     if prog.empty_groups { return false }
     for ins in prog.instrs {
         match ins.op {
@@ -380,15 +380,15 @@ priv fn guard_for(prog: Program, cfg: CliConfig, mode: CharMode) -> Guard {
     .None
 }
 
-/// Whether the inputs are ones this program reads the way the original does. A missing file, a
-/// folder and an unreadable file all go to the original, which words and orders its own messages.
-priv fn inputs_covered(prog: Program, cfg: CliConfig, mode: CharMode) -> bool needs { std.sys.Fs, original.HostSys } {
+/// Whether the inputs are ones the fast path reads the way GNU sed does. A missing file, a
+/// folder and an unreadable file all go to `whole`, which has the messages.
+priv fn inputs_covered(prog: Program, cfg: CliConfig, mode: CharMode) -> bool needs { std.sys.Fs, host.HostSys } {
     let need_ascii: bool = prog.changes_case || (mode is .Utf8 && prog.reads_chars)
     if mode is .Bytes && prog.any_byte { return false }
     // GNU's own engines disagree on what `.` takes in some malformed text. A file can be checked
     // for it first; a pipe can't.
     let need_clean: bool = prog.guard is .None && (need_ascii || (mode is .Utf8 && prog.any_byte))
-    // Never consume a named stream to decide whether an unbuffered call needs the original.
+    // Never consume a named stream to decide whether an unbuffered call needs `whole`.
     if cfg.buffering is .Unbuffered && need_clean { return false }
     let stdin_used: bool = cfg.files.len() == 0u64
     for f in cfg.files { if f == "-" { stdin_used = true } }
@@ -421,8 +421,7 @@ priv fn inputs_covered(prog: Program, cfg: CliConfig, mode: CharMode) -> bool ne
     // F names a lone standard input "-" whether implicit or explicit.
     if regular_only && stdin_used && cfg.files.len() > 1u64 { return false }
     if stdin_used {
-        if need_clean || !original.stdin_readable() || !original.at_ease(true, false) { return false }
-        if !(prog.guard is .None) && !original.room_for_pipe() { return false }
+        if need_clean || !host.stdin_readable() || !host.at_ease(true, false) { return false }
         if has_quit(prog) && cfg.files.len() > 1u64 { return false }
     }
     let data: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -433,7 +432,7 @@ priv fn inputs_covered(prog: Program, cfg: CliConfig, mode: CharMode) -> bool ne
         if !(st.kind is .File) {
             if regular_only { return false }
             if cfg.buffering is .Unbuffered {
-                let facts: original.FileFacts = try { original.facts_of_path(f)? } catch { std.os.Errno { .. } => return false }
+                let facts: host.FileFacts = try { host.facts_of_path(f)? } catch { std.os.Errno { .. } => return false }
                 if (facts.mode & 0o170000u32) != 0o010000u32 { return false }
             }
             if !(prog.guard is .None) { return false }
@@ -453,7 +452,7 @@ priv fn inputs_covered(prog: Program, cfg: CliConfig, mode: CharMode) -> bool ne
             data.clear()
             data.push_str(f)
             data.push_byte(0u8)
-            try { let _ = original.HostSys.access(data.view_of(), 4i32)? } catch { std.os.Errno { .. } => return false }
+            try { let _ = host.HostSys.access(data.view_of(), 4i32)? } catch { std.os.Errno { .. } => return false }
         } else {
             let readable: bool = try { std.sys.Fs.close_quiet(std.sys.Fs.open(f, .Read)?); true } catch { std.sys.IoError { .. } => false }
             if !readable { return false }

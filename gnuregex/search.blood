@@ -1,0 +1,295 @@
+/// Finding a match and what its groups hold. Ported from glibc 2.41's `posix/regexec.c`.
+namespace gnuregex
+
+/// A piece of text that a group took and a `\1` repeats.
+@derive(Copy)
+pub struct BackRef { node: i64, at: i64, from: i64, to: i64, reach: u64, more: bool = false }
+
+/// The states along a way through the text, kept between tries.
+pub struct Path { next: i64 = 0, log: Vec<i64> }
+
+pub struct GroupEnd { node: i64, at: i64, path: Path }
+
+/// A place where a group begins that some `\1` asks for.
+pub struct GroupStart { node: i64, at: i64, path: Path, ends: Vec<GroupEnd> }
+
+/// One search, glibc's `re_match_context_t`.
+pub struct Search {
+    input: Input
+    /// The state at each place, or -1.
+    log: Vec<i64>
+    logs: bool = false
+    top: i64 = 0
+    last: i64 = -1
+    last_node: i64 = 0
+    backs: Vec<BackRef>
+    longest: i64 = 1
+    starts: Vec<GroupStart>
+}
+
+/// A compiled pattern.
+pub struct Pattern {
+    dfa: Dfa
+    /// `^` and `$` also match beside new lines in the text.
+    newline_anchor: bool
+}
+
+pub fn Pattern.compile(pat: [u8], syntax: Syntax, newline_anchor: bool) -> Pattern fails { BadPattern } {
+    Pattern { dfa: compile_dfa(pat, syntax)?, newline_anchor }
+}
+
+/// How many groups the pattern has.
+pub fn Pattern.groups(p: Pattern) -> u64 { p.dfa.nsub.to_u64() }
+
+/// `re_search`: whether `text` has a match from `start` on. `regs` gets where the whole and each group start and end, in
+/// pairs, -1 for a group that took no part. With `want` false only the whole counts.
+pub fn Pattern.search(mut p: Pattern, text: [u8], start0: u64, want: bool, mut regs: Vec<i64>) -> bool {
+    let len: i64 = text.len.to_i64()
+    let start: i64 = start0.to_i64()
+    let end: i64 = len
+    let groups: i64 = if want && !p.dfa.syntax.no_sub { p.dfa.nsub + 1 } else { 1i64 }
+    let fast: bool = p.dfa.has_fastmap && start != end && !p.dfa.can_be_null
+    // Without a state for the middle of a line, only the start of the text will do.
+    if p.dfa.states[p.dfa.init_state.to_u64()].nodes.len() == 0 && p.dfa.states[p.dfa.init_word.to_u64()].nodes.len() == 0
+        && (p.dfa.states[p.dfa.init_nl.to_u64()].nodes.len() == 0 || !p.newline_anchor) {
+        if start != 0 && end != 0 { return false }
+        start = 0
+        end = 0
+    }
+    let m: Search = Search { input: Input.new(len, p.dfa.syntax.icase, p.dfa.mb), log: [], backs: [], starts: [] }
+    m.input.word_ops = p.dfa.word_ops
+    m.input.newline_anchor = p.newline_anchor
+    let first_len: i64 = std.num.max(p.dfa.nodes.len().to_i64() + 1, if p.dfa.mb { MB_MAX } else { 1i64 })
+    m.input.resize(std.num.min(len + 1, first_len))
+    if !m.input.icase && !m.input.mb { m.input.valid_len = len; m.input.valid_raw_len = len }
+    m.logs = groups > 1 || p.dfa.has_mb_node
+    if m.logs { for _i in 0i64..m.input.bufs_len + 1 { m.log.push(-1) } }
+    m.input.tip = CTX_NEWLINE | CTX_BEGBUF
+    let at: i64 = start
+    loop {
+        if at > end { return false }
+        if fast {
+            while at < end && !p.dfa.fastmap[text[at.to_u64()].to_u64()] { at += 1 }
+            if at == end && !p.dfa.fastmap[if at >= len { 0u64 } else { text[at.to_u64()].to_u64() }] { return false }
+        }
+        m.input.restart(p.dfa, text, at)
+        if p.dfa.mb && !m.input.first_byte(0) { at += 1; continue }
+        m.top = 0
+        m.backs.clear()
+        m.longest = 0
+        let last: i64 = run(mut p.dfa, mut m, text, mut at)
+        if last != -1 {
+            m.last = last
+            if groups > 1 || p.dfa.nbackref > 0 { m.last_node = halt_node(p.dfa, m, text, m.log[last.to_u64()], last) }
+            if (groups > 1 && p.dfa.plural) || p.dfa.nbackref > 0 { if prune(mut p.dfa, mut m, text) { break } } else { break }
+        }
+        m.starts.clear()
+        m.backs.clear()
+        at += 1
+    }
+    regs.clear()
+    regs.push(0)
+    regs.push(m.last)
+    for _i in 1i64..groups { regs.push(-1); regs.push(-1) }
+    if groups > 1 && !fill_groups(p.dfa, m, text, groups, mut regs) { return false }
+    for i in 0u64..regs.len() {
+        if regs[i] == -1 { continue }
+        // Back from the buffer's places to the text's.
+        if m.input.offsets_needed { regs[i] = if regs[i] == m.input.valid_len { m.input.valid_raw_len } else { m.input.offsets[regs[i].to_u64()] } }
+        regs[i] += at
+    }
+    if groups > 1 {
+        for i in 0u64..p.dfa.subexp_map.len() {
+            let same: u64 = p.dfa.subexp_map[i].to_u64()
+            if same != i {
+                regs[2 * i + 2] = regs[2 * same + 2]
+                regs[2 * i + 3] = regs[2 * same + 3]
+            }
+        }
+    }
+    true
+}
+
+/// `check_matching`: the end of the longest match from the start of the buffer, or -1. Then `first` moves to
+/// where the next try makes sense.
+priv fn run(mut d: Dfa, mut m: Search, raw: [u8], mut first: i64) -> i64 {
+    let state: i64 = d.init_state
+    if d.states[state.to_u64()].has_constraint {
+        let c: u32 = m.input.context(d, raw, -1)
+        if (c & CTX_WORD) != 0 { state = d.init_word }
+        else if c == 0 { state = d.init_state }
+        else if (c & CTX_BEGBUF) != 0 && (c & CTX_NEWLINE) != 0 { state = d.init_begbuf }
+        else if (c & CTX_NEWLINE) != 0 { state = d.init_nl }
+    }
+    let last: i64 = -1
+    let waiting: bool = true
+    let next_start: i64 = 0
+    if m.logs {
+        m.log[0] = state
+        if d.nbackref > 0 {
+            waiting = false
+            note_starts(d, mut m, d.states[state.to_u64()].nodes, 0)
+            if d.states[state.to_u64()].has_backref {
+                let nodes: Vec<i64> = d.states[state.to_u64()].nodes.clone()
+                follow_backs(mut d, mut m, raw, nodes)
+            }
+        }
+    }
+    if d.states[state.to_u64()].halt && (!d.states[state.to_u64()].has_constraint || halt_node(d, m, raw, state, 0) != 0) { last = 0 }
+    // glibc doesn't count an empty match at the very start here.
+    let found: bool = false
+    while m.input.stop > m.input.cur {
+        let old: i64 = state
+        let next: i64 = m.input.cur + 1
+        if (next >= m.input.bufs_len && m.input.bufs_len < m.input.len) || (next >= m.input.valid_len && m.input.valid_len < m.input.len) { extend(mut m, raw, next + 1) }
+        let s: u64 = state.to_u64()
+        if d.states[s].accept_mb { follow_wide(mut d, mut m, raw, s) }
+        let c: u8 = m.input.at(raw, m.input.cur)
+        m.input.cur = next
+        if d.states[s].table.len() == 0 { d.build_table(s) }
+        let slot: u64 = c.to_u64()
+        if d.states[s].by_word && (m.input.context(d, raw, next - 1) & CTX_WORD) != 0 { slot += 256 }
+        state = d.states[s].table[slot]
+        if m.logs { state = merge_log(mut d, mut m, raw, state) }
+        if state < 0 {
+            if !m.logs { break }
+            state = recover(mut d, mut m, raw)
+            if state < 0 { break }
+        }
+        if waiting { if old == state { next_start = next } else { waiting = false } }
+        if d.states[state.to_u64()].halt && (!d.states[state.to_u64()].has_constraint || halt_node(d, m, raw, state, m.input.cur) != 0) {
+            last = m.input.cur
+            found = true
+        }
+    }
+    if !found { first += next_start }
+    last
+}
+
+/// `check_halt_state_context`: the node by which `state` ends a match at `at`, or 0.
+priv fn halt_node(d: Dfa, m: Search, raw: [u8], state: i64, at: i64) -> i64 {
+    let context: u32 = m.input.context(d, raw, at)
+    for n in d.states[state.to_u64()].nodes {
+        let t: Token = d.nodes[n.to_u64()]
+        if t.kind == END_OF_RE && (t.constraint == 0 || !breaks_next(t.constraint, context)) { return n }
+    }
+    0
+}
+
+/// `extend_buffers`.
+priv fn extend(mut m: Search, raw: [u8], least: i64) {
+    m.input.resize(std.num.max(least, std.num.min(m.input.len, m.input.bufs_len * 2)))
+    if m.logs { while m.log.len().to_i64() < m.input.bufs_len + 1 { m.log.push(-1) } }
+    if m.input.icase || m.input.mb { m.input.build(raw) }
+}
+
+/// `clean_state_log_if_needed`: makes the log reach to `to`.
+priv fn reach(mut m: Search, raw: [u8], to: i64) {
+    if (to >= m.input.bufs_len && m.input.bufs_len < m.input.len) || (to >= m.input.valid_len && m.input.valid_len < m.input.len) { extend(mut m, raw, to + 1) }
+    if m.top < to {
+        for i in m.top + 1..to + 1 { m.log[i.to_u64()] = -1 }
+        m.top = to
+    }
+}
+
+/// `merge_state_with_log`: a character or a `\1` that began earlier may end here too.
+priv fn merge_log(mut d: Dfa, mut m: Search, raw: [u8], next0: i64) -> i64 {
+    let next: i64 = next0
+    let at: i64 = m.input.cur
+    let k: u64 = at.to_u64()
+    if at > m.top {
+        m.log[k] = next
+        m.top = at
+    } else if m.log[k] < 0 { m.log[k] = next }
+    else {
+        let old: u64 = m.log[k].to_u64()
+        let nodes: Vec<i64> = if next >= 0 { union_of(d.states[next.to_u64()].entrance_nodes(), d.states[old].entrance_nodes()) } else { d.states[old].entrance_nodes().to_vec() }
+        next = d.state_in(nodes, m.input.context(d, raw, at - 1))
+        m.log[k] = next
+    }
+    if d.nbackref > 0 && next >= 0 {
+        note_starts(d, mut m, d.states[next.to_u64()].nodes, at)
+        if d.states[next.to_u64()].has_backref {
+            let nodes: Vec<i64> = d.states[next.to_u64()].nodes.clone()
+            follow_backs(mut d, mut m, raw, nodes)
+            next = m.log[k]
+        }
+    }
+    next
+}
+
+/// `find_recover_state`.
+priv fn recover(mut d: Dfa, mut m: Search, raw: [u8]) -> i64 {
+    loop {
+        let top: i64 = m.top
+        let at: i64 = m.input.cur
+        loop {
+            at += 1
+            if at > top { return -1 }
+            m.input.cur += 1
+            if m.log[at.to_u64()] >= 0 { break }
+        }
+        let s: i64 = merge_log(mut d, mut m, raw, -1)
+        if s >= 0 { return s }
+    }
+}
+
+/// `check_node_accept_bytes`: how many bytes a node takes that goes by characters.
+priv fn wide_size(d: Dfa, node: i64, p: Input, raw: [u8], at: i64) -> i64 {
+    let t: Token = d.nodes[node.to_u64()]
+    if t.kind == OP_UTF8_PERIOD { return loose_char(p, raw, at) }
+    let size: i64 = p.char_size(at)
+    if size <= 1 { return 0 }
+    if t.kind == OP_PERIOD { return size }
+    if t.kind != COMPLEX_BRACKET { return 0 }
+    let s: CharSet = d.charsets[t.idx.to_u64()]
+    let wc: u32 = p.wcs[at.to_u64()]
+    let hit: bool = false
+    for c in s.chars { if c == wc { hit = true } }
+    if !hit { for c in s.classes { if char_in_class(wc, c) { hit = true } } }
+    if !hit { for k in 0u64..s.ranges.len() / 2 { if s.ranges[2 * k] <= wc && wc <= s.ranges[2 * k + 1] { hit = true } } }
+    if hit == s.non_match { 0i64 } else { size }
+}
+
+/// How `.` reads a character when the pattern goes by bytes: up to six of them, as UTF-8 once was.
+priv fn loose_char(p: Input, raw: [u8], at: i64) -> i64 {
+    let c: u8 = p.at(raw, at)
+    if c < 0xc2 || c >= 0xfe || at + 2 > p.len { return 0 }
+    let e: u8 = p.at(raw, at + 1)
+    let size: i64 = if c < 0xe0 { 2i64 } else if c < 0xf0 { 3i64 } else if c < 0xf8 { 4i64 } else if c < 0xfc { 5i64 } else { 6i64 }
+    if (c == 0xe0 && e < 0xa0) || (c == 0xf0 && e < 0x90) || (c == 0xf8 && e < 0x88) || (c == 0xfc && e < 0x84) || at + size > p.len { return 0 }
+    for i in 1i64..size { if (p.at(raw, at + i) & 0xc0) != 0x80 { return 0 } }
+    size
+}
+
+/// `check_node_accept`: whether a node takes the byte at `at`.
+priv fn takes_byte(d: Dfa, m: Search, raw: [u8], t: Token, at: i64) -> bool {
+    let c: u8 = m.input.at(raw, at)
+    if t.kind == CHARACTER { if t.c != c { return false } }
+    else if t.kind == SIMPLE_BRACKET { if !has_bit(d.sets[t.idx.to_u64()], c) { return false } }
+    else if t.kind == OP_PERIOD || t.kind == OP_UTF8_PERIOD {
+        if (t.kind == OP_UTF8_PERIOD && c >= 128) || (c == '\n' && d.syntax.multiline) { return false }
+    } else { return false }
+    t.constraint == 0 || !breaks_next(t.constraint, m.input.context(d, raw, at))
+}
+
+/// `transit_state_mb`: writes down where characters of several bytes lead.
+priv fn follow_wide(mut d: Dfa, mut m: Search, raw: [u8], state: u64) {
+    for i in 0u64..d.states[state].nodes.len() {
+        let n: i64 = d.states[state].nodes[i]
+        let t: Token = d.nodes[n.to_u64()]
+        if !t.accept_mb { continue }
+        let at: i64 = m.input.cur
+        if t.constraint != 0 && breaks_next(t.constraint, m.input.context(d, raw, at)) { continue }
+        let size: i64 = wide_size(d, n, m.input, raw, at)
+        if size == 0 { continue }
+        let to: i64 = at + size
+        if m.longest < size { m.longest = size }
+        reach(mut m, raw, to)
+        let old: i64 = m.log[to.to_u64()]
+        let next: u64 = d.nexts[n.to_u64()].to_u64()
+        let nodes: Vec<i64> = if old < 0 { d.eclosures[next].clone() } else { union_of(d.states[old.to_u64()].entrance_nodes(), d.eclosures[next]) }
+        let context: u32 = m.input.context(d, raw, to - 1)
+        m.log[to.to_u64()] = d.state_in(nodes, context)
+    }
+}

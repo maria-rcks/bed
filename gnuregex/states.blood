@@ -1,0 +1,265 @@
+/// Sets of nodes, and the automaton's states, which are made as they are met. Ported from glibc 2.41's
+/// `posix/regex_internal.c` and `regexec.c`.
+namespace gnuregex
+
+/// Whether the ordered `set` has `x`.
+priv fn has_node(set: [i64], x: i64) -> bool {
+    if set.len < 8 {
+        for y in set { if y == x { return true } }
+        return false
+    }
+    let lo: u64 = 0
+    let hi: u64 = set.len - 1
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if set[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    set[lo] == x
+}
+
+/// `re_node_set_insert`. It doesn't look whether `x` is there already, and neither does glibc.
+priv fn insert_node(mut set: Vec<i64>, x: i64) {
+    set.push(x)
+    let i: u64 = set.len() - 1
+    while i > 0 && set[i - 1] > x {
+        set[i] = set[i - 1]
+        i -= 1
+    }
+    set[i] = x
+}
+
+/// Adds all of `more` to `set`.
+priv fn merge_nodes(mut set: Vec<i64>, more: [i64]) {
+    if more.len == 0 { return }
+    let n: u64 = set.len()
+    if n == 0 || set[n - 1] < more[0] {
+        for x in more { set.push(x) }
+        return
+    }
+    let fresh: u64 = 0
+    let i: u64 = 0
+    for x in more {
+        while i < n && set[i] < x { i += 1 }
+        if i < n && set[i] == x { i += 1 } else { fresh += 1 }
+    }
+    if fresh == 0 { return }
+    for _k in 0u64..fresh { set.push(0) }
+    // From the top down, so nothing is overwritten before it moved.
+    let w: u64 = n + fresh
+    let a: u64 = n
+    let b: u64 = more.len
+    while b > 0 {
+        if a > 0 && set[a - 1] > more[b - 1] {
+            w -= 1
+            a -= 1
+            set[w] = set[a]
+        } else if a > 0 && set[a - 1] == more[b - 1] {
+            w -= 1
+            a -= 1
+            b -= 1
+            set[w] = more[b]
+        } else {
+            w -= 1
+            b -= 1
+            set[w] = more[b]
+        }
+    }
+}
+
+priv fn union_of(a: [i64], b: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(a.len + b.len)
+    for x in a { out.push(x) }
+    merge_nodes(mut out, b)
+    out
+}
+
+/// `re_node_set_add_intersect`: adds to `set` what is in both `a` and `b`.
+priv fn add_common(mut set: Vec<i64>, a: [i64], b: [i64]) {
+    let both: Vec<i64> = []
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < a.len && k < b.len {
+        if a[i] == b[k] {
+            if !has_node(set, a[i]) { both.push(a[i]) }
+            i += 1
+            k += 1
+        } else if a[i] < b[k] { i += 1 } else { k += 1 }
+    }
+    merge_nodes(mut set, both)
+}
+
+priv fn drop_node(mut set: Vec<i64>, x: i64) {
+    for i in 0u64..set.len() { if set[i] == x { let _ = try set.remove(i); return } }
+}
+
+priv fn same_nodes(a: [i64], b: [i64]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0u64..a.len { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn hash_of(nodes: [i64], context: u32) -> u64 {
+    let h: u64 = nodes.len + context.to_u64()
+    for n in nodes { h += n.to_u64() }
+    h
+}
+
+/// `re_acquire_state`: the state of these nodes, whatever is before it, or -1 for none.
+pub fn Dfa.state_of(mut d: Dfa, nodes: [i64]) -> i64 {
+    if nodes.len == 0 { return -1 }
+    let h: u64 = hash_of(nodes, 0u32)
+    let b: u64 = h & (d.buckets.len() - 1)
+    for s in d.buckets[b] { if d.states[s.to_u64()].hash == h && same_nodes(d.states[s.to_u64()].nodes, nodes) { return s } }
+    let s: State = State { hash: h, nodes: nodes.to_vec(), eaters: [], entrance: [], inveclosure: [], table: [] }
+    for n in nodes {
+        let t: Token = d.nodes[n.to_u64()]
+        if t.kind == CHARACTER && t.constraint == 0 { continue }
+        if t.accept_mb { s.accept_mb = true }
+        if t.kind == END_OF_RE { s.halt = true }
+        else if t.kind == OP_BACK_REF { s.has_backref = true }
+        else if t.kind == ANCHOR || t.constraint != 0 { s.has_constraint = true }
+    }
+    d.add_state(move s, b)
+}
+
+/// `re_acquire_state_context`: the same after `context`.
+pub fn Dfa.state_in(mut d: Dfa, nodes: [i64], context: u32) -> i64 {
+    if nodes.len == 0 { return -1 }
+    let h: u64 = hash_of(nodes, context)
+    let b: u64 = h & (d.buckets.len() - 1)
+    for k in d.buckets[b] {
+        let s: State = d.states[k.to_u64()]
+        if s.hash == h && s.context == context && same_nodes(s.entrance_nodes(), nodes) { return k }
+    }
+    let s: State = State { hash: h, context, nodes: nodes.to_vec(), eaters: [], entrance: [], inveclosure: [], table: [] }
+    let gone: u64 = 0
+    for i in 0u64..nodes.len {
+        let t: Token = d.nodes[nodes[i].to_u64()]
+        if t.kind == CHARACTER && t.constraint == 0 { continue }
+        if t.accept_mb { s.accept_mb = true }
+        if t.kind == END_OF_RE { s.halt = true } else if t.kind == OP_BACK_REF { s.has_backref = true }
+        if t.constraint != 0 {
+            if !s.narrowed {
+                s.narrowed = true
+                s.entrance = nodes.to_vec()
+                s.has_constraint = true
+            }
+            if breaks_prev(t.constraint, context) {
+                let _ = try s.nodes.remove(i - gone)
+                gone += 1
+            }
+        }
+    }
+    d.add_state(move s, b)
+}
+
+pub fn State.entrance_nodes(s: State) -> [i64] { if s.narrowed { s.entrance.view_of() } else { s.nodes.view_of() } }
+
+pub fn Dfa.add_state(mut d: Dfa, move s: State, bucket: u64) -> i64 {
+    for n in s.nodes { if !is_epsilon(d.nodes[n.to_u64()].kind) { s.eaters.push(n) } }
+    let at: i64 = d.states.len().to_i64()
+    d.states.push(move s)
+    d.buckets[bucket].push(at)
+    at
+}
+
+/// The bytes that `t` takes, given what must come next. False when there are none.
+pub fn Dfa.accepted(d: Dfa, t: Token, mut out: [u64; 4]) -> bool {
+    out = [0u64; 4]
+    if t.kind == CHARACTER { set_bit(mut out, t.c) }
+    else if t.kind == SIMPLE_BRACKET { out = d.sets[t.idx.to_u64()] }
+    else if t.kind == OP_PERIOD || t.kind == OP_UTF8_PERIOD {
+        out = if t.kind == OP_UTF8_PERIOD || d.mb { ASCII_BITS } else { [EVERY; 4] }
+        if d.syntax.multiline { clear_bit(mut out, '\n') }
+    } else { return false }
+    let must: u32 = t.constraint
+    if must == 0 { return true }
+    if (must & NEXT_NEWLINE) != 0 {
+        let nl: bool = has_bit(out, '\n')
+        out = [0u64; 4]
+        if !nl { return false }
+        set_bit(mut out, '\n')
+    }
+    if (must & NEXT_ENDBUF) != 0 { return false }
+    if (must & NEXT_WORD) != 0 {
+        if t.kind == CHARACTER && !t.word_char { return false }
+        for k in 0u64..4u64 { out[k] &= if d.mb { d.word_char[k] | (EVERY ^ ASCII_BITS[k]) } else { d.word_char[k] } }
+        if no_bits(out) { return false }
+    }
+    if (must & NEXT_NOTWORD) != 0 {
+        if t.kind == CHARACTER && t.word_char { return false }
+        for k in 0u64..4u64 { out[k] &= EVERY ^ (if d.mb { d.word_char[k] & ASCII_BITS[k] } else { d.word_char[k] }) }
+        if no_bits(out) { return false }
+    }
+    true
+}
+
+/// `build_trtable`: where each byte leads from `state`.
+pub fn Dfa.build_table(mut d: Dfa, state: u64) {
+    // Bytes that lead to the same nodes, and those nodes.
+    let groups: Vec<[u64; 4]> = []
+    let members: Vec<Vec<i64>> = []
+    for i in 0u64..d.states[state].nodes.len() {
+        let n: i64 = d.states[state].nodes[i]
+        let t: Token = d.nodes[n.to_u64()]
+        let left: [u64; 4] = [0u64; 4]
+        if !d.accepted(t, mut left) { continue }
+        let j: u64 = 0
+        while j < groups.len() {
+            let common: [u64; 4] = [0u64; 4]
+            let rest: [u64; 4] = [0u64; 4]
+            for k in 0u64..4u64 {
+                common[k] = left[k] & groups[j][k]
+                rest[k] = groups[j][k] & (EVERY ^ left[k])
+            }
+            if no_bits(common) { j += 1; continue }
+            for k in 0u64..4u64 { left[k] &= EVERY ^ groups[j][k] }
+            if !no_bits(rest) {
+                groups.push(rest)
+                groups[j] = common
+                members.push(members[j].clone())
+            }
+            insert_node(mut members[j], n)
+            if no_bits(left) { break }
+            j += 1
+        }
+        if !no_bits(left) {
+            groups.push(left)
+            members.push([n])
+        }
+    }
+    let plain: Vec<i64> = []
+    let word: Vec<i64> = []
+    let line: Vec<i64> = []
+    let by_word: bool = false
+    for m in members {
+        let follows: Vec<i64> = []
+        for n in m { if d.nexts[n.to_u64()] != -1 { merge_nodes(mut follows, d.eclosures[d.nexts[n.to_u64()].to_u64()]) } }
+        let s: i64 = d.state_in(follows, 0u32)
+        plain.push(s)
+        if s >= 0 && d.states[s.to_u64()].has_constraint {
+            let w: i64 = d.state_in(follows, CTX_WORD)
+            if w != s && d.mb { by_word = true }
+            word.push(w)
+            line.push(d.state_in(follows, CTX_NEWLINE))
+        } else {
+            word.push(s)
+            line.push(s)
+        }
+    }
+    let table: Vec<i64> = Vec.filled(if by_word { 512u64 } else { 256u64 }, -1i64)
+    for j in 0u64..groups.len() {
+        for c in 0u64..256u64 {
+            if !has_bit(groups[j], c.to_u8()) { continue }
+            if c == 10 {
+                table[c] = line[j]
+                if by_word { table[c + 256] = line[j] }
+            } else if by_word {
+                table[c] = plain[j]
+                table[c + 256] = word[j]
+            } else { table[c] = if has_bit(d.word_char, c.to_u8()) { word[j] } else { plain[j] } }
+        }
+    }
+    d.states[state].table = move table
+    d.states[state].by_word = by_word
+}

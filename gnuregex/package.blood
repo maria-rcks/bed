@@ -1,0 +1,5 @@
+/// Patterns as GNU sed reads them: glibc's regular expressions and the automaton of gnulib's `dfa.c` before them.
+Package {
+    name: "gnuregex"
+    src: "."
+}

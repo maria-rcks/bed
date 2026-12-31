@@ -1,10 +1,9 @@
-/// Going over to the original in the middle of the input. Some patterns are only certain on lines of
+/// Going over to the complete path in the middle of the input. Some patterns are only certain on lines of
 /// plain text: `\w` where every byte is ASCII, `.` where every character is well formed. When each
-/// line stands alone, this program does all lines up to the first odd one, and the original gets
-/// the rest. Nobody can see where one ended and the other began.
+/// line stands alone, the fast path does all lines up to the first odd one, and `whole` gets the rest.
 namespace sed
 
-/// Which lines this program is certain about.
+/// Which lines the fast path is certain about.
 @derive(Eq, Copy)
 pub enum Guard {
     /// All of them, or the inputs were looked through before the start.
@@ -17,7 +16,7 @@ pub enum Guard {
     WellFormed,
 }
 
-/// Input the original still has to do.
+/// Input that is still to be done.
 pub struct Remainder {
     /// What was already read of it.
     taken: std.bytes.Bytes,
@@ -51,10 +50,8 @@ priv fn lines_stand_alone(prog: Program) -> bool {
     true
 }
 
-/// Lets the original do the rest of the input and answers its exit status. Everything this program
-/// printed is already out. Where nothing can go wrong with the rest any more, the process becomes the
-/// original: it is in a file, or all of it has been read. An open pipe is fed to it as a child.
-priv fn finish_with_original(cfg: CliConfig, move rest: Remainder) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, original.HostSys } {
+/// Lets `whole` do the rest of the input and answers its exit status. Everything printed so far is already out.
+priv fn finish_whole(cfg: CliConfig, move rest: Remainder) -> u8 needs { std.sys.Env, host.HostSys } {
     let args: Vec<std.bytes.Bytes> = []
     if cfg.quiet { args.push(bytes_own(b"-n")) }
     if cfg.dialect is .Ere { args.push(bytes_own(b"-E")) }
@@ -66,19 +63,11 @@ priv fn finish_with_original(cfg: CliConfig, move rest: Remainder) -> u8 needs {
             args.push(text.clone())
         }
     }
-    let read_error: i32 = 0i32
-    if !original.rewind_stdin(rest.taken.len()) {
-        if rest.more {
-            if original.feed("sed", "BLOOD_SED_ORIGINAL", args, rest.taken.view_of(), .Some(sep_byte(cfg.sep)), false) is .Some(fed) {
-                if fed.read_error != 0i32 && fed.code == 0u8 { return complain(make_error_code("read error on stdin: ${errno_text(fed.read_error)}", 4u8)) }
-                if fed.broken && fed.code == 0u8 { return complain(make_error_code("couldn't pass the input on", 4u8)) }
-                return fed.code
-            }
-            // No child to be had: read it all first. A read that fails is reported before the rest is done.
-            read_error = original.read_rest(mut rest.taken, std.u64.MAX)
-        }
-        if read_error != 0i32 { return complain(make_error_code("read error on stdin: ${errno_text(read_error)}", 4u8)) }
-        if !original.stdin_from(rest.taken.view_of()) { return complain(make_error_code("couldn't pass the input on", 4u8)) }
-    }
-    original.run("sed", "BLOOD_SED_ORIGINAL", args)
+    run_whole(args, whole.Start { taken: move rest.taken, ended: !rest.more, name: std.bytes.of_str(cfg.input_name) })
+}
+
+/// Runs all of GNU sed.
+priv fn run_whole(args: Vec<std.bytes.Bytes>, move start: whole.Start) -> u8 needs { std.sys.Env, host.HostSys } {
+    let columns: std.bytes.Bytes = std.os.env_bytes("COLS") ?? std.bytes.Bytes.new()
+    whole.sed(args, host.called_as("sed"), char_mode() is .Utf8, std.os.env_bytes("POSIXLY_CORRECT") is .Some(_), columns, move start)
 }
