@@ -288,8 +288,16 @@ priv fn follow_wide(mut d: Dfa, mut m: Search, raw: [u8], state: u64) {
         reach(mut m, raw, to)
         let old: i64 = m.log[to.to_u64()]
         let next: u64 = d.nexts[n.to_u64()].to_u64()
-        let nodes: Vec<i64> = if old < 0 { d.eclosures[next].clone() } else { union_of(d.states[old.to_u64()].entrance_nodes(), d.eclosures[next]) }
         let context: u32 = m.input.context(d, raw, to - 1)
-        m.log[to.to_u64()] = d.state_in(nodes, context)
+        // Most characters lead where the last one did, so that is kept.
+        let slot: u64 = 3 * n.to_u64() + context.to_u64()
+        if old < 0 && context < 3 && d.after_wide[slot] != -2 {
+            m.log[to.to_u64()] = d.after_wide[slot]
+            continue
+        }
+        let nodes: Vec<i64> = if old < 0 { d.eclosures[next].clone() } else { union_of(d.states[old.to_u64()].entrance_nodes(), d.eclosures[next]) }
+        let new: i64 = d.state_in(nodes, context)
+        if old < 0 && context < 3 { d.after_wide[slot] = new }
+        m.log[to.to_u64()] = new
     }
 }

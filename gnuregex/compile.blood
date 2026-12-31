@@ -174,6 +174,8 @@ pub struct Dfa {
     nsub: i64 = 0
     /// Which group each group is the same as, or empty.
     subexp_map: Vec<i64>
+    /// The state after each node that takes a whole character, for three contexts, or -2 when not known yet.
+    after_wide: Vec<i64>
     fastmap: [bool; 256]
     has_fastmap: bool = false
     can_be_null: bool = false
@@ -188,7 +190,7 @@ priv fn compile_dfa(pat: [u8], syntax: Syntax) -> Dfa fails { BadPattern } {
     let d: Dfa = Dfa {
         nodes: [], nexts: [], origin: [], edests: [], eclosures: [], inveclosures: [], sets: [], charsets: [],
         states: [], buckets: Vec.filled(size, Vec.new<i64>()), trees: [], utf8: syntax.utf8, mb: syntax.utf8,
-        word_char: [0u64; 4], syntax, subexp_map: [], fastmap: [false; 256],
+        word_char: [0u64; 4], syntax, subexp_map: [], after_wide: [], fastmap: [false; 256],
     }
     let p: Input = Input.new(pat.len.to_i64(), syntax.icase, syntax.utf8)
     if pat.len > 0 { p.resize(p.len + 1) }
@@ -209,6 +211,7 @@ priv fn compile_dfa(pat: [u8], syntax: Syntax) -> Dfa fails { BadPattern } {
     d.first_states(d.trees[d.trees[root.to_u64()].first.to_u64()].node)
     d.trees = []
     d.origin = []
+    for _i in 0u64..d.nodes.len() * 3 { d.after_wide.push(-2) }
     if !syntax.icase { d.build_fastmap() }
     d
 }
