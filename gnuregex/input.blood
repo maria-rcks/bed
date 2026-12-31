@@ -180,7 +180,11 @@ pub fn Input.build(mut p: Input, raw: [u8]) {
         if p.icase { p.build_upper_chars(raw) } else { p.build_chars(raw) }
     } else if p.icase {
         let end: i64 = std.num.min(p.bufs_len, p.len)
-        for i in p.valid_len..end { p.mbs[i.to_u64()] = to_upper(raw[(p.raw_idx + i).to_u64()].to_u32()).to_u8() }
+        // By bytes, only ASCII has capitals.
+        for i in p.valid_len..end {
+            let c: u8 = raw[(p.raw_idx + i).to_u64()]
+            p.mbs[i.to_u64()] = if c >= 'a' && c <= 'z' { c - 32u8 } else { c }
+        }
         if end > p.valid_len { p.valid_len = end }
         p.valid_raw_len = p.valid_len
     } else {
