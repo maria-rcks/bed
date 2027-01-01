@@ -169,7 +169,7 @@ pub fn Dfa.accepted(d: Dfa, t: Token, mut out: [u64; 4]) -> bool {
     if t.kind == CHARACTER { set_bit(mut out, t.c) }
     else if t.kind == SIMPLE_BRACKET { out = d.sets[t.idx.to_u64()] }
     else if t.kind == OP_PERIOD || t.kind == OP_UTF8_PERIOD {
-        out = if t.kind == OP_UTF8_PERIOD || d.mb { ASCII_BITS } else { [EVERY; 4] }
+        out = if t.kind == OP_UTF8_PERIOD { ASCII_BITS } else if d.mb { d.alone } else { [EVERY; 4] }
         if d.syntax.multiline { clear_bit(mut out, '\n') }
     } else { return false }
     let must: u32 = t.constraint
@@ -183,12 +183,12 @@ pub fn Dfa.accepted(d: Dfa, t: Token, mut out: [u64; 4]) -> bool {
     if (must & NEXT_ENDBUF) != 0 { return false }
     if (must & NEXT_WORD) != 0 {
         if t.kind == CHARACTER && !t.word_char { return false }
-        for k in 0u64..4u64 { out[k] &= if d.mb { d.word_char[k] | (EVERY ^ ASCII_BITS[k]) } else { d.word_char[k] } }
+        for k in 0u64..4u64 { out[k] &= if d.mb { d.word_char[k] | (EVERY ^ d.alone[k]) } else { d.word_char[k] } }
         if no_bits(out) { return false }
     }
     if (must & NEXT_NOTWORD) != 0 {
         if t.kind == CHARACTER && t.word_char { return false }
-        for k in 0u64..4u64 { out[k] &= EVERY ^ (if d.mb { d.word_char[k] & ASCII_BITS[k] } else { d.word_char[k] }) }
+        for k in 0u64..4u64 { out[k] &= EVERY ^ (if d.mb { d.word_char[k] & d.alone[k] } else { d.word_char[k] }) }
         if no_bits(out) { return false }
     }
     true

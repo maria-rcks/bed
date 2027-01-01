@@ -56,7 +56,7 @@ pub fn Pattern.search(mut p: Pattern, text: [u8], start0: u64, want: bool, mut r
         start = 0
         end = 0
     }
-    let m: Search = Search { input: Input.new(len, p.dfa.syntax.icase, p.dfa.mb), log: [], backs: [], starts: [] }
+    let m: Search = Search { input: Input.new(len, p.dfa.syntax.icase, p.dfa.mb, p.dfa.syntax.set), log: [], backs: [], starts: [] }
     m.input.word_ops = p.dfa.word_ops
     m.input.newline_anchor = p.newline_anchor
     let first_len: i64 = std.num.max(p.dfa.nodes.len().to_i64() + 1, if p.dfa.mb { MB_MAX } else { 1i64 })

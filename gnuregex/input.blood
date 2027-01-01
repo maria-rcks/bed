@@ -1,4 +1,4 @@
-/// The text being matched, as glibc's `re_string_t`: the bytes, and in UTF-8 the character that starts at each.
+/// The text being matched, as glibc's `re_string_t`: the bytes, and where they make up characters the one that starts at each.
 /// Ported from glibc 2.41's `posix/regex_internal.c`.
 namespace gnuregex
 
@@ -14,7 +14,7 @@ priv const MB_MAX: i64 = 6
 pub struct Input {
     /// The text in capitals, when case doesn't count. Otherwise the text itself is used, from `raw_idx` on.
     mbs: Vec<u8>
-    /// In UTF-8, the character at each byte that starts one, and WEOF at the others.
+    /// The character at each byte that starts one, and WEOF at the others.
     wcs: Vec<u32>
     /// Where each byte of `mbs` comes from, once a capital had another length than its small letter.
     offsets: Vec<i64>
@@ -36,8 +36,8 @@ pub struct Input {
     mb: bool
 }
 
-pub fn Input.new(len: i64, icase: bool, mb: bool) -> Input {
-    Input { mbs: [], wcs: [], offsets: [], st: MbState {}, raw_len: len, len, raw_stop: len, stop: len, icase, mb }
+pub fn Input.new(len: i64, icase: bool, mb: bool, set: u8) -> Input {
+    Input { mbs: [], wcs: [], offsets: [], st: MbState.of(set), raw_len: len, len, raw_stop: len, stop: len, icase, mb }
 }
 
 /// The byte at `i`, or 0 past the end.
@@ -125,6 +125,7 @@ pub fn Input.build_upper_chars(mut p: Input, raw: [u8]) {
         let n: i64 = next_char(raw, at, std.num.min((end - i).to_u64(), raw.len - at), mut p.st, mut wc)
         if n > 0 {
             let up: u32 = to_upper(wc)
+            if up == WEOF { up = wc }
             let buf: [u8; 6] = [0u8; 6]
             let size: i64 = if up != wc { put_char(up, mut buf).to_i64() } else { 0i64 }
             if size > 0 && size != n {
@@ -180,10 +181,9 @@ pub fn Input.build(mut p: Input, raw: [u8]) {
         if p.icase { p.build_upper_chars(raw) } else { p.build_chars(raw) }
     } else if p.icase {
         let end: i64 = std.num.min(p.bufs_len, p.len)
-        // By bytes, only ASCII has capitals.
         for i in p.valid_len..end {
             let c: u8 = raw[(p.raw_idx + i).to_u64()]
-            p.mbs[i.to_u64()] = if c >= 'a' && c <= 'z' { c - 32u8 } else { c }
+            p.mbs[i.to_u64()] = if c >= 'a' && c <= 'z' { c - 32u8 } else if c < 128 { c } else { byte_to_upper(p.st.set, c) }
         }
         if end > p.valid_len { p.valid_len = end }
         p.valid_raw_len = p.valid_len
@@ -239,7 +239,7 @@ priv fn move_down<T: std.Copy>(mut v: Vec<T>, by: i64, count: i64) {
 pub fn Input.restart(mut p: Input, d: Dfa, raw: [u8], idx: i64) {
     let offset: i64 = idx - p.raw_idx
     if offset < 0 {
-        p.st = MbState {}
+        p.st = MbState.of(p.st.set)
         p.len = p.raw_len
         p.stop = p.raw_stop
         p.valid_len = 0

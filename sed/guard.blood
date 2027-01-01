@@ -69,5 +69,5 @@ priv fn finish_whole(cfg: CliConfig, move rest: Remainder) -> u8 needs { std.sys
 /// Runs all of GNU sed.
 priv fn run_whole(args: Vec<std.bytes.Bytes>, move start: whole.Start) -> u8 needs { std.sys.Env, host.HostSys } {
     let columns: std.bytes.Bytes = std.os.env_bytes("COLS") ?? std.bytes.Bytes.new()
-    whole.sed(args, host.called_as("sed"), char_mode() is .Utf8, std.os.env_bytes("POSIXLY_CORRECT") is .Some(_), columns, move start)
+    whole.sed(args, host.called_as("sed"), char_set(), std.os.env_bytes("POSIXLY_CORRECT") is .Some(_), columns, move start)
 }

@@ -122,12 +122,12 @@ priv fn target(mut f: Files, o: Options, mut r: Reader, mut p: Program, writing:
 
 /// `is_mb_char`: whether the byte is part of a longer character. So is a NUL.
 priv fn in_char(o: Options, c: i32, mut st: gnuregex.MbState) -> bool {
-    if !o.utf8 { return false }
+    if !gnuregex.is_wide(o.set) { return false }
     let one: [u8; 1] = [c.to_u8()]
     let pending: bool = st.have != 0
     let wc: u32 = 0
     let n: i64 = gnuregex.next_char(one, 0u64, 1u64, mut st, mut wc)
-    if n == -1 { st = gnuregex.MbState {}; return false }
+    if n == -1 { st = gnuregex.MbState.of(o.set); return false }
     n == -2 || n == 0 || pending
 }
 
@@ -163,9 +163,9 @@ priv fn bracket(o: Options, mut r: Reader, mut p: Program, mut b: std.bytes.Byte
 
 /// `match_slash`: the text up to the delimiter, or `.None` when the line or the script ends first.
 priv fn delimited(f: Files, o: Options, mut r: Reader, mut p: Program, slash: i32, regex: bool) -> Option<std.bytes.Bytes> needs { host.HostSys } fails { Stop } {
-    let st: gnuregex.MbState = gnuregex.MbState {}
+    let st: gnuregex.MbState = gnuregex.MbState.of(o.set)
     if in_char(o, slash, mut st) { bad(f, r, mut p, "delimiter character is not a single-byte character")? }
-    st = gnuregex.MbState {}
+    st = gnuregex.MbState.of(o.set)
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     let c: i32 = 0
     loop {
@@ -199,13 +199,13 @@ priv fn hex_value(c: u8) -> i32 {
 /// `normalize_text`: turns `\t`, `\x41`, `\cA` and the like into their bytes.
 priv fn normalize(f: Files, o: Options, r: Reader, mut p: Program, s: [u8], kind: TextKind) -> std.bytes.Bytes needs { host.HostSys } fails { Stop } {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
-    let st: gnuregex.MbState = gnuregex.MbState {}
+    let st: gnuregex.MbState = gnuregex.MbState.of(o.set)
     // Outside of GNU's own mode, nothing changes in brackets: 0 outside, 1 inside, else the sign of `[:x:]`.
     let inside: u8 = 0
     let i: u64 = 0
     while i < s.len {
         let n: i64 = 1
-        if o.utf8 {
+        if gnuregex.is_wide(o.set) {
             let wc: u32 = 0
             n = gnuregex.next_char(s, i, s.len - i, mut st, mut wc)
         }
@@ -614,11 +614,11 @@ priv fn unknown(f: Files, r: Reader, mut p: Program, c: i32) needs { host.HostSy
 /// The characters of `s`. Bytes that are none stand for themselves.
 priv fn characters(o: Options, s: [u8]) -> Vec<std.bytes.Bytes> {
     let out: Vec<std.bytes.Bytes> = []
-    let st: gnuregex.MbState = gnuregex.MbState {}
+    let st: gnuregex.MbState = gnuregex.MbState.of(o.set)
     let i: u64 = 0
     while i < s.len {
         let n: i64 = 1
-        if o.utf8 {
+        if gnuregex.is_wide(o.set) {
             let wc: u32 = 0
             n = gnuregex.next_char(s, i, s.len - i, mut st, mut wc)
             if n <= 0 { n = 1 }

@@ -14,7 +14,7 @@ pub struct Regex {
 pub fn Regex.compile(f: Files, o: Options, place: Place, move pat: std.bytes.Bytes, icase: bool, multiline: bool, groups: i64) -> Regex needs { host.HostSys } fails { Stop } {
     let x: gnuregex.Syntax = gnuregex.Syntax {
         extended: o.extended, icase, multiline, no_sub: groups == 0, lone_paren: !(o.posix is .Extended),
-        no_gnu_ops: o.posix is .Basic, limited_ops: o.posix is .Basic && !o.extended, utf8: o.utf8,
+        no_gnu_ops: o.posix is .Basic, limited_ops: o.posix is .Basic && !o.extended, set: o.set,
     }
     let made: Result<gnuregex.Pattern, str> = try { .Ok(gnuregex.Pattern.compile(pat, x, o.end == '\n' && multiline)?) } catch { gnuregex.BadPattern { why } => .Err(why) }
     match move made {

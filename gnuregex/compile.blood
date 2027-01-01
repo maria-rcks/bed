@@ -18,7 +18,8 @@ pub struct Syntax {
     no_gnu_ops: bool = false
     /// Without `\+`, `\?` and `\|`.
     limited_ops: bool = false
-    utf8: bool = false
+    /// How bytes make up characters.
+    set: u8 = BYTES
 }
 
 /// Why a pattern is refused, in glibc's words.
@@ -168,6 +169,8 @@ pub struct Dfa {
     has_mb_node: bool = false
     utf8: bool
     mb: bool
+    /// The bytes that are characters by themselves.
+    alone: [u64; 4]
     word_ops: bool = false
     word_char: [u64; 4]
     syntax: Syntax
@@ -183,18 +186,29 @@ pub struct Dfa {
 
 priv const ASCII_BITS: [u64; 4] = [EVERY, EVERY, 0u64, 0u64]
 
+priv fn bytes_alone(set: u8) -> [u64; 4] {
+    let out: [u64; 4] = ASCII_BITS
+    if set >= SJIS { for c in 128u64..256u64 { if char_of_byte(set, c.to_u8()) != WEOF { set_bit(mut out, c.to_u8()) } } }
+    out
+}
+
+/// The bytes that are characters in `class` by themselves.
+priv fn bytes_in_class(set: u8, class: u8, mut out: [u64; 4]) {
+    for c in 0u64..(if set < SJIS { 128u64 } else { 256u64 }) { if char_in_class(char_of_byte(set, c.to_u8()), class) { set_bit(mut out, c.to_u8()) } }
+}
+
 /// `re_compile_pattern`.
 priv fn compile_dfa(pat: [u8], syntax: Syntax) -> Dfa fails { BadPattern } {
     let size: u64 = 1
     while size <= pat.len { size *= 2 }
     let d: Dfa = Dfa {
         nodes: [], nexts: [], origin: [], edests: [], eclosures: [], inveclosures: [], sets: [], charsets: [],
-        states: [], buckets: Vec.filled(size, Vec.new<i64>()), trees: [], utf8: syntax.utf8, mb: syntax.utf8,
+        states: [], buckets: Vec.filled(size, Vec.new<i64>()), trees: [], utf8: syntax.set == UTF8, mb: is_wide(syntax.set), alone: bytes_alone(syntax.set),
         word_char: [0u64; 4], syntax, subexp_map: [], after_wide: [], fastmap: [false; 256],
     }
-    let p: Input = Input.new(pat.len.to_i64(), syntax.icase, syntax.utf8)
+    let p: Input = Input.new(pat.len.to_i64(), syntax.icase, d.mb, syntax.set)
     if pat.len > 0 { p.resize(p.len + 1) }
-    if syntax.icase && syntax.utf8 {
+    if syntax.icase && d.mb {
         loop {
             p.build(pat)
             if p.valid_raw_len >= p.raw_len || p.bufs_len > p.valid_len + MB_MAX { break }
@@ -243,7 +257,7 @@ priv fn peek(mut t: Token, mut p: Input, pat: [u8], x: Syntax, caret: bool) -> i
         let e: u8 = p.peek_case(pat, 1)
         t.c = e
         t.kind = CHARACTER
-        t.word_char = if p.mb { is_word_char(p.char_at(pat, p.cur + 1)) } else { is_word_byte(e) }
+        t.word_char = if p.mb { is_word_char(p.char_at(pat, p.cur + 1)) } else { is_word_byte(e, x.set) }
         let gnu: bool = !x.no_gnu_ops
         if e == '|' { if !x.limited_ops && !x.extended { t.kind = OP_ALT } }
         else if e >= '1' && e <= '9' {
@@ -271,7 +285,7 @@ priv fn peek(mut t: Token, mut p: Input, pat: [u8], x: Syntax, caret: bool) -> i
         return 2
     }
     t.kind = CHARACTER
-    t.word_char = if p.mb { is_word_char(p.char_at(pat, p.cur)) } else { is_word_byte(c) }
+    t.word_char = if p.mb { is_word_char(p.char_at(pat, p.cur)) } else { is_word_byte(c, x.set) }
     if c == '*' { t.kind = OP_DUP_ASTERISK }
     else if c == '[' { t.kind = OP_OPEN_BRACKET }
     else if c == '.' { t.kind = OP_PERIOD }
@@ -387,7 +401,8 @@ priv fn parse_expression(mut d: Dfa, mut p: Input, pat: [u8], mut t: Token, nest
         let what: u32 = t.idx.to_u32()
         if (what & (WORD_DELIM | NOT_WORD_DELIM | WORD_FIRST | WORD_LAST)) != 0 && !d.word_ops {
             d.word_ops = true
-            for c in 0u64..128u64 { if is_word_byte(c.to_u8()) { set_bit(mut d.word_char, c.to_u8()) } }
+            bytes_in_class(x.set, ALNUM, mut d.word_char)
+            set_bit(mut d.word_char, '_')
         }
         if what == WORD_DELIM || what == NOT_WORD_DELIM {
             t.idx = (if what == WORD_DELIM { WORD_FIRST } else { INSIDE_WORD }).to_i64()
@@ -548,10 +563,10 @@ pub fn Dfa.postorder(d: Dfa, root: i64) -> Vec<i64> {
 /// The tree of `\w`, `\s` and their opposites.
 pub fn Dfa.class_tree(mut d: Dfa, class: u8, underscore: bool, inverted: bool) -> i64 {
     let set: [u64; 4] = [0u64; 4]
-    for c in 0u64..128u64 { if byte_in_class(c.to_u8(), class) { set_bit(mut set, c.to_u8()) } }
+    bytes_in_class(d.syntax.set, class, mut set)
     if underscore { set_bit(mut set, '_') }
     if inverted { for k in 0u64..4u64 { set[k] ^= EVERY } }
-    if d.mb { for k in 0u64..4u64 { set[k] &= ASCII_BITS[k] } }
+    if d.mb { for k in 0u64..4u64 { set[k] &= d.alone[k] } }
     d.sets.push(set)
     let tree: i64 = d.new_tree(-1, -1, Token { kind: SIMPLE_BRACKET, idx: d.sets.len().to_i64() - 1 })
     if !d.mb { return tree }
@@ -604,8 +619,12 @@ priv fn parse_elem(mut p: Input, pat: [u8], t: Token, len: i64, hyphen: bool) ->
     e
 }
 
-/// The place of a range's end. Both locales order characters by number, but glibc knows it for single bytes only.
-priv fn collation_of(e: Elem) -> u32 fails { BadPattern } {
+/// The place of a range's end. Characters go by number, which glibc knows in UTF-8 for single bytes only.
+priv fn collation_of(e: Elem, set: u8) -> u32 fails { BadPattern } {
+    if set >= SJIS && is_wide(set) {
+        if e.kind is .Wide { return e.wc }
+        if e.kind is .Byte && char_of_byte(set, e.c) != WEOF { return char_of_byte(set, e.c) }
+    }
     if e.kind is .Equiv | .Class { fail BadPattern { why: BAD_RANGE } }
     if e.kind is .Byte { return e.c.to_u32() }
     if e.kind is .Coll && e.name.len() == 1 { return e.name.byte(0u64).to_u32() }
@@ -652,11 +671,12 @@ priv fn parse_bracket(mut d: Dfa, mut p: Input, pat: [u8], mut t: Token) -> i64 
             // Both kinds are refused before either is looked up.
             if a.kind is .Equiv | .Class { fail BadPattern { why: BAD_RANGE } }
             if b.kind is .Equiv | .Class { fail BadPattern { why: BAD_RANGE } }
-            let lo: u32 = collation_of(a)?
-            let hi: u32 = collation_of(b)?
+            let lo: u32 = collation_of(a, d.syntax.set)?
+            let hi: u32 = collation_of(b, d.syntax.set)?
             if lo > hi { fail BadPattern { why: BAD_RANGE } }
             if d.mb { wide.ranges.push(lo); wide.ranges.push(hi) }
-            for c in lo.to_u64()..hi.to_u64() + 1 { set_bit(mut set, c.to_u8()) }
+            if hi < 256 { for c in lo.to_u64()..hi.to_u64() + 1 { set_bit(mut set, c.to_u8()) } }
+            else { for c in 0u64..256u64 { let here: u32 = char_of_byte(d.syntax.set, c.to_u8()); if here >= lo && here <= hi && here != WEOF { set_bit(mut set, c.to_u8()) } } }
         } else {
             match a.kind {
                 .Byte => set_bit(mut set, a.c),
@@ -669,7 +689,7 @@ priv fn parse_bracket(mut d: Dfa, mut p: Input, pat: [u8], mut t: Token) -> i64 
                     let .Some(named) = class_named(a.name.view_of()) else { fail BadPattern { why: BAD_CLASS } }
                     let class: u8 = if d.syntax.icase && (named == UPPER || named == LOWER) { ALPHA } else { named }
                     wide.classes.push(class)
-                    for c in 0u64..128u64 { if byte_in_class(c.to_u8(), class) { set_bit(mut set, c.to_u8()) } }
+                    bytes_in_class(d.syntax.set, class, mut set)
                 },
             }
         }
@@ -678,7 +698,7 @@ priv fn parse_bracket(mut d: Dfa, mut p: Input, pat: [u8], mut t: Token) -> i64 
     }
     p.cur += len
     if wide.non_match { for k in 0u64..4u64 { set[k] ^= EVERY } }
-    if d.mb { for k in 0u64..4u64 { set[k] &= ASCII_BITS[k] } }
+    if d.mb { for k in 0u64..4u64 { set[k] &= d.alone[k] } }
     let complex: bool = wide.chars.len() > 0 || wide.ranges.len() > 0 || (d.mb && (wide.classes.len() > 0 || wide.non_match))
     let wide_tree: i64 = -1
     if complex {
@@ -1006,7 +1026,7 @@ pub fn Dfa.build_fastmap(mut d: Dfa) {
             } else if t.kind == COMPLEX_BRACKET {
                 let s: CharSet = d.charsets[t.idx.to_u64()]
                 if s.classes.len() > 0 || s.non_match || s.ranges.len() > 0 {
-                    for c in 0xc2u64..0xfeu64 { d.fastmap[c] = true }
+                    for c in 128u64..256u64 { if leads(d.syntax.set, c.to_u8()) { d.fastmap[c] = true } }
                 } else {
                     for wc in s.chars {
                         let buf: [u8; 6] = [0u8; 6]

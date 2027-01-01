@@ -1,5 +1,59 @@
-/// Bytes and characters, as glibc's `mbrtowc` and `iswctype` see them in C and C.UTF-8.
+/// Bytes and characters, as glibc's `mbrtowc` and `iswctype` see them in C, C.UTF-8 and the sets from before Unicode.
 namespace gnuregex
+
+/// How text is read: each byte by itself, as UTF-8, or as one of the sets from before it.
+pub const BYTES: u8 = 0
+pub const UTF8: u8 = 1
+pub const SJIS: u8 = 2
+pub const CP932: u8 = 3
+pub const EUC_JP: u8 = 4
+pub const EUC_KR: u8 = 5
+pub const CP949: u8 = 6
+pub const GB2312: u8 = 7
+pub const GBK: u8 = 8
+pub const GB18030: u8 = 9
+pub const BIG5: u8 = 10
+pub const BIG5_HKSCS: u8 = 11
+pub const EUC_TW: u8 = 12
+/// From here on, every character is one byte.
+pub const ISO_8859_1: u8 = 13
+pub const ISO_8859_2: u8 = 14
+pub const ISO_8859_3: u8 = 15
+pub const ISO_8859_4: u8 = 16
+pub const ISO_8859_5: u8 = 17
+pub const ISO_8859_6: u8 = 18
+pub const ISO_8859_7: u8 = 19
+pub const ISO_8859_8: u8 = 20
+pub const ISO_8859_9: u8 = 21
+pub const ISO_8859_10: u8 = 22
+pub const ISO_8859_13: u8 = 23
+pub const ISO_8859_14: u8 = 24
+pub const ISO_8859_15: u8 = 25
+pub const ISO_8859_16: u8 = 26
+pub const KOI8_R: u8 = 27
+pub const KOI8_U: u8 = 28
+pub const KOI8_T: u8 = 29
+pub const CP1250: u8 = 30
+pub const CP1251: u8 = 31
+pub const CP1252: u8 = 32
+pub const CP1253: u8 = 33
+pub const CP1254: u8 = 34
+pub const CP1256: u8 = 35
+pub const CP1257: u8 = 36
+pub const TIS_620: u8 = 37
+pub const GEORGIAN_PS: u8 = 38
+pub const PT154: u8 = 39
+pub const RK1048: u8 = 40
+
+/// Whether a character of `set` can have several bytes.
+pub fn is_wide(set: u8) -> bool { set != BYTES && set <= EUC_TW }
+
+/// A character of an older set is its code with this bit and, from bit 24 on, the set's number.
+priv const OLD: u32 = 0x80000000
+priv fn set_of(c: u32) -> u8 { ((c >> 24u32) & 0x7f).to_u8() }
+
+/// Where the codes of four bytes begin.
+priv const LONG_CODE: u32 = 0x10000
 
 /// The twelve classes a bracket can name, in the order of [[class_named]].
 priv const NAMES: [str; 12] = ["alpha", "upper", "lower", "digit", "xdigit", "space", "punct", "alnum", "print", "graph", "cntrl", "blank"]
@@ -22,12 +76,16 @@ pub const WEOF: u32 = 0xffffffff
 
 /// The part of a character that was read so far. glibc keeps it when the next byte doesn't fit.
 @derive(Copy, Eq)
-pub struct MbState { have: u8 = 0, all: u8 = 0, value: u32 = 0 }
+pub struct MbState { have: u8 = 0, all: u8 = 0, value: u32 = 0, set: u8 = UTF8 }
+
+/// The start of a text in `set`.
+pub fn MbState.of(set: u8) -> MbState { MbState { set } }
 
 /// `mbrtowc`: the bytes taken from `s[from..from + n]`, 0 for a NUL, -1 for bytes that are no character,
 /// and -2 when the character isn't complete.
 pub fn next_char(s: [u8], from: u64, n: u64, mut st: MbState, mut wc: u32) -> i64 {
     if n == 0 { return -2 }
+    if st.set != UTF8 { return next_old(s, from, n, mut st, mut wc) }
     let have: u8 = st.have
     let all: u8 = st.all
     let value: u32 = st.value
@@ -64,6 +122,114 @@ pub fn next_char(s: [u8], from: u64, n: u64, mut st: MbState, mut wc: u32) -> i6
     i.to_i64()
 }
 
+/// The same in an older set.
+priv fn next_old(s: [u8], from: u64, n: u64, mut st: MbState, mut wc: u32) -> i64 {
+    let set: u8 = st.set
+    let b: [u8; 4] = [(st.value >> 16u32).to_u8(), (st.value >> 8u32).to_u8(), st.value.to_u8(), 0u8]
+    let have: u8 = st.have
+    for i in 0u64..n {
+        let c: u8 = s[from + i]
+        if have == 0 && c < 128 {
+            wc = c.to_u32()
+            return if c == 0 { 0i64 } else { 1i64 }
+        }
+        b[have.to_u64()] = c
+        have += 1
+        let code: u32 = b[0].to_u32()
+        if have == 1 {
+            if class_of_code(set, code) is .None { if leads(set, c) { continue } else { return -1 } }
+        } else {
+            let all: u8 = if set == EUC_JP && b[0] == 0x8f { 3u8 } else if (set == EUC_TW && b[0] == 0x8e) || (set == GB18030 && b[1] >= '0' && b[1] <= '9') { 4u8 } else { 2u8 }
+            // Codes of three bytes are kept without their highest bit, so no shorter one may look like that.
+            if c < 0x30 || (set == EUC_JP && c < 0xa1) { return -1 }
+            if have < all { continue }
+            code = if all == 2 { (code << 8u32) | c.to_u32() }
+                else if all == 3 { (b[1].to_u32() << 8u32) | (c & 0x7f).to_u32() }
+                else if set == EUC_TW { LONG_CODE + (((b[1].to_u32() << 8u32) | b[2].to_u32()) << 8u32 | c.to_u32()) }
+                else { LONG_CODE + (((code - 0x81) * 10 + (b[1] - '0').to_u32()) * 256 + b[2].to_u32()) * 10 + (c - '0').to_u32() }
+            if code < LONG_CODE && class_of_code(set, code) is .None { return -1 }
+        }
+        wc = OLD | (set.to_u32() << 24u32) | code
+        st = MbState { set }
+        return i.to_i64() + 1
+    }
+    st = MbState { have, value: (b[0].to_u32() << 16u32) | (b[1].to_u32() << 8u32) | b[2].to_u32(), set }
+    -2
+}
+
+/// The run that `code` is in, as its place in the table.
+priv fn run_with(runs: [u32], bounds: (u64, u64), step: u64, code: u32) -> Option<u64> {
+    let lo: u64 = bounds.0 / step
+    let hi: u64 = bounds.1 / step
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        let first: u32 = runs[mid * step] & 0xffff
+        if code < first { hi = mid } else if code > first + ((runs[mid * step] >> 16u32) & 0xff) { lo = mid + 1 } else { return .Some(mid * step) }
+    }
+    .None
+}
+
+/// The class of a character of an older set, or `.None` when there is none with this code.
+priv fn class_of_code(set: u8, code: u32) -> Option<u8> {
+    // Four bytes are Chinese characters, but for a few of GB18030's.
+    if code >= LONG_CODE { return .Some(0) }
+    if run_with(OLD_RUNS, runs_of(set), 1u64, code) is .Some(k) { return .Some((OLD_RUNS[k] >> 24u32).to_u8()) }
+    .None
+}
+
+/// Whether the byte `c` begins a longer character in `set`.
+pub fn leads(set: u8, c: u8) -> bool {
+    if set == UTF8 { return c >= 0xc2 && c < 0xfe }
+    if c < 128 || set == BYTES { return false }
+    if (set == EUC_JP && c == 0x8f) || (set == EUC_TW && c == 0x8e) || (set == GB18030 && c > 0x80 && c < 0xff) { return true }
+    let first: u32 = c.to_u32() << 8u32
+    let (from, to): (u64, u64) = runs_of(set)
+    for k in from..to { let r: u32 = OLD_RUNS[k]; if (r & 0xff00) == first && (set != EUC_JP || (r & 0xff) >= 0x80) { return true } }
+    false
+}
+
+/// `btowc`: the character that the byte `c` is by itself, or WEOF when it is none. GBK's 0x80 is one only to `mbrtowc`.
+pub fn char_of_byte(set: u8, c: u8) -> u32 {
+    if c < 128 { return c.to_u32() }
+    if set < SJIS || set == GBK || class_of_code(set, c.to_u32()) is .None { return WEOF }
+    OLD | (set.to_u32() << 24u32) | c.to_u32()
+}
+
+/// `toupper`: what the byte `c` is when case doesn't count.
+pub fn byte_to_upper(set: u8, c: u8) -> u8 {
+    if c < 128 { return to_upper(c.to_u32()).to_u8() }
+    let up: u32 = to_upper(char_of_byte(set, c))
+    if up == WEOF { c } else { up.to_u8() }
+}
+
+/// `isprint` of a `char`, to which 255 is the end of a file.
+pub fn prints(set: u8, c: u8) -> bool { if c < 128 { c >= 32 && c < 127 } else if c == 255 { false } else { (set == GBK && c == 0x80) || char_in_class(char_of_byte(set, c), PRINT) } }
+
+priv fn old_in_class(c: u32, class: u8) -> bool {
+    let .Some(k) = class_of_code(set_of(c), c & 0xffffff) else { return false }
+    match class {
+        ALPHA | ALNUM => k < 3,
+        UPPER => k == 1,
+        LOWER => k == 2,
+        PUNCT => k == 3,
+        SPACE | BLANK => k == 4,
+        PRINT => k < 5,
+        GRAPH => k < 4,
+        CNTRL => k == 5,
+        _ => false,
+    }
+}
+
+/// The other case of a character of an older set, or WEOF when the set doesn't have it.
+priv fn old_paired(c: u32, runs: [u32], bounds: (u64, u64)) -> u32 {
+    let code: u32 = c & 0xffffff
+    let .Some(k) = run_with(runs, bounds, 2u64, code) else { return c }
+    let to: u32 = runs[k + 1]
+    if to == 0 { return WEOF }
+    let other: u32 = to + code - (runs[k] & 0xffff)
+    if other < 128 { other } else { (c ^ code) | other }
+}
+
 /// `wcrtomb`: writes `wc` to `out` and answers its length, or 0 when it is no character.
 pub fn put_char(wc: u32, mut out: [u8; 6]) -> u64 {
     if wc < 0x80 { out[0] = wc.to_u8(); return 1 }
@@ -79,8 +245,38 @@ pub fn put_char(wc: u32, mut out: [u8; 6]) -> u64 {
         out[2] = (0x80u32 | (wc & 0x3f)).to_u8()
         return 3
     }
+    if wc >= OLD {
+        if wc == WEOF { return 0 }
+        let set: u8 = set_of(wc)
+        let code: u32 = wc & 0xffffff
+        if code < 0x100 { out[0] = code.to_u8(); return 1 }
+        if code < LONG_CODE {
+            if set == EUC_JP && (code & 0x80) == 0 {
+                out[0] = 0x8f
+                out[1] = (code >> 8u32).to_u8()
+                out[2] = (code | 0x80).to_u8()
+                return 3
+            }
+            out[0] = (code >> 8u32).to_u8()
+            out[1] = code.to_u8()
+            return 2
+        }
+        let rest: u32 = code - LONG_CODE
+        if set == EUC_TW {
+            out[0] = 0x8e
+            out[1] = (rest >> 16u32).to_u8()
+            out[2] = (rest >> 8u32).to_u8()
+            out[3] = rest.to_u8()
+        } else {
+            let front: u32 = rest / 2560
+            out[0] = (0x81 + front / 10).to_u8()
+            out[1] = (48 + front % 10).to_u8()
+            out[2] = (rest / 10).to_u8()
+            out[3] = (48 + rest % 10).to_u8()
+        }
+        return 4
+    }
     // glibc still writes what UTF-8 once had room for, up to six bytes.
-    if wc > 0x7fffffff { return 0 }
     let n: u64 = if wc < 0x200000 { 4u64 } else if wc < 0x4000000 { 5u64 } else { 6u64 }
     let rest: u32 = wc
     let i: u64 = n
@@ -131,9 +327,10 @@ priv fn in_ranges(c: u32, ranges: [u32]) -> bool {
     false
 }
 
-/// `iswctype` in C.UTF-8.
+/// `iswctype`.
 pub fn char_in_class(c: u32, class: u8) -> bool {
     if c < 128 { return byte_in_class(c.to_u8(), class) }
+    if c >= OLD { return c != WEOF && old_in_class(c, class) }
     match class {
         0u8 => in_ranges(c, WIDE_ALPHA),
         1u8 => in_ranges(c, WIDE_UPPER),
@@ -164,22 +361,22 @@ priv fn paired(c: u32, runs: [i32]) -> u32 {
     c
 }
 
-/// `towupper` in C.UTF-8.
+/// `towupper`.
 pub fn to_upper(c: u32) -> u32 {
     if c < 128 { return if c >= 'a' && c <= 'z' { c - 32 } else { c } }
-    paired(c, TO_UPPER)
+    if c >= OLD { if c == WEOF { c } else { old_paired(c, OLD_UP, capitals_of(set_of(c))) } } else { paired(c, TO_UPPER) }
 }
 
-/// `towlower` in C.UTF-8.
+/// `towlower`.
 pub fn to_lower(c: u32) -> u32 {
     if c < 128 { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
-    paired(c, TO_LOWER)
+    if c >= OLD { if c == WEOF { c } else { old_paired(c, OLD_LOW, small_of(set_of(c))) } } else { paired(c, TO_LOWER) }
 }
 
 /// Whether `\w` takes the character.
 priv fn is_word_char(c: u32) -> bool { c == '_' || char_in_class(c, ALNUM) }
 
-priv fn is_word_byte(c: u8) -> bool { c == '_' || byte_in_class(c, ALNUM) }
+priv fn is_word_byte(c: u8, set: u8) -> bool { c == '_' || char_in_class(char_of_byte(set, c), ALNUM) }
 
 
 @inline

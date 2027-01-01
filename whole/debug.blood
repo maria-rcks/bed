@@ -9,8 +9,8 @@ priv fn debug_line(mut r: Run, s: str) needs { host.HostSys } fails { Stop } {
 }
 
 /// `debug_print_char`. A byte past ASCII comes out as the negative number C makes of it.
-priv fn push_shown(mut b: std.bytes.Bytes, c: u8) {
-    if c >= 32 && c < 127 && c != '\\' { b.push_byte(c); return }
+priv fn push_shown(mut b: std.bytes.Bytes, c: u8, set: u8) {
+    if gnuregex.prints(set, c) && c != '\\' { b.push_byte(c); return }
     b.push_byte('\\')
     let named: u8 = match c { 7u8 => 'a', 12u8 => 'f', 13u8 => 'r', 9u8 => 't', 11u8 => 'v', 10u8 => 'n', '\\' => '\\', _ => 0u8 }
     if named != 0 { b.push_byte(named); return }
@@ -35,7 +35,7 @@ priv fn show_input(mut r: Run) needs { host.HostSys } fails { Stop } {
 /// `debug_print_line`.
 priv fn show_space(mut r: Run, hold: bool) needs { host.HostSys } fails { Stop } {
     let b: std.bytes.Bytes = text(if hold { "HOLD:    " } else { "PATTERN: " })
-    for c in (if hold { r.hold.view_of() } else { r.line.view_of() }) { push_shown(mut b, c) }
+    for c in (if hold { r.hold.view_of() } else { r.line.view_of() }) { push_shown(mut b, c, r.o.set) }
     b.push_byte('\n')
     put(mut r.files, b)?
 }
@@ -55,17 +55,17 @@ priv fn show_registers(mut r: Run) needs { host.HostSys } fails { Stop } {
     put(mut r.files, b)?
 }
 
-priv fn push_regex(mut b: std.bytes.Bytes, p: Program, which: i64) {
+priv fn push_regex(mut b: std.bytes.Bytes, p: Program, which: i64, set: u8) {
     b.push_byte('/')
-    if which >= 0 { for c in p.regexes[which.to_u64()].pat.view_of() { if c == '/' { b.push_str("\\/") } else { push_shown(mut b, c) } } }
+    if which >= 0 { for c in p.regexes[which.to_u64()].pat.view_of() { if c == '/' { b.push_str("\\/") } else { push_shown(mut b, c, set) } } }
     b.push_byte('/')
 }
 
-priv fn push_addr(mut b: std.bytes.Bytes, p: Program, a: Addr) {
+priv fn push_addr(mut b: std.bytes.Bytes, p: Program, a: Addr, set: u8) {
     match a.kind {
         .Null => b.push_str("[ADDR-NULL]"),
         .Regex => {
-            push_regex(mut b, p, a.regex)
+            push_regex(mut b, p, a.regex, set)
             if a.regex >= 0 {
                 if p.regexes[a.regex.to_u64()].icase { b.push_byte('I') }
                 if p.regexes[a.regex.to_u64()].multiline { b.push_byte('M') }
@@ -80,8 +80,8 @@ priv fn push_addr(mut b: std.bytes.Bytes, p: Program, a: Addr) {
 }
 
 /// `debug_print_subst`.
-priv fn push_subst(mut b: std.bytes.Bytes, p: Program, s: Subst) {
-    push_regex(mut b, p, s.regex)
+priv fn push_subst(mut b: std.bytes.Bytes, p: Program, s: Subst, set: u8) {
+    push_regex(mut b, p, s.regex, set)
     let last: u8 = ASIS
     for part in s.parts {
         if part.kind != last {
@@ -113,8 +113,8 @@ priv fn push_command(mut b: std.bytes.Bytes, o: Options, p: Program, i: u64, mut
     let c: Command = p.commands[i]
     if c.cmd == '}' { level -= 1 }
     for _i in 0i64..std.num.max(level, 0i64) { b.push_str("  ") }
-    if c.a1 is .Some(a) { push_addr(mut b, p, a) }
-    if c.a2 is .Some(a) { b.push_byte(','); push_addr(mut b, p, a) }
+    if c.a1 is .Some(a) { push_addr(mut b, p, a, o.set) }
+    if c.a2 is .Some(a) { b.push_byte(','); push_addr(mut b, p, a, o.set) }
     if c.bang != (c.cmd == '{') { b.push_byte('!') }
     if c.a1 is .Some(_) { b.push_byte(' ') }
     b.push_byte(c.cmd)
@@ -127,15 +127,15 @@ priv fn push_command(mut b: std.bytes.Bytes, o: Options, p: Program, i: u64, mut
         'r' => { b.push_byte(' '); b.push_bytes(c.name) },
         'R' => { b.push_byte(' '); b.push_bytes(p.reads[c.which.to_u64()].name) },
         'w' | 'W' => b.push_bytes(p.writes[c.which.to_u64()].name),
-        's' => push_subst(mut b, p, p.substs[c.which.to_u64()]),
+        's' => push_subst(mut b, p, p.substs[c.which.to_u64()], o.set),
         'y' => {
             // By bytes, only those that change are listed, in their own order.
             let map: [u8; 256] = [0u8; 256]
             for k in 0u64..256u64 { map[k] = k.to_u8() }
-            if !o.utf8 { for k in 0u64..c.pairs.len() / 2 { map[c.pairs[2 * k].byte(0u64).to_u64()] = c.pairs[2 * k + 1].byte(0u64) } }
+            if !gnuregex.is_wide(o.set) { for k in 0u64..c.pairs.len() / 2 { map[c.pairs[2 * k].byte(0u64).to_u64()] = c.pairs[2 * k + 1].byte(0u64) } }
             for side in 0u64..2u64 {
                 b.push_byte('/')
-                if o.utf8 { for k in 0u64..c.pairs.len() / 2 { b.push_bytes(c.pairs[2 * k + side]) } }
+                if gnuregex.is_wide(o.set) { for k in 0u64..c.pairs.len() / 2 { b.push_bytes(c.pairs[2 * k + side]) } }
                 else { for k in 0u64..256u64 { if map[k] != k.to_u8() { b.push_byte(if side == 0 { k.to_u8() } else { map[k] }) } } }
             }
             b.push_byte('/')

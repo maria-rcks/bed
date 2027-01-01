@@ -327,8 +327,8 @@ priv fn add_cased(o: Options, mut to: std.bytes.Bytes, s: [u8], how: u8) {
     while i < s.len {
         let wc: u32 = 0
         let n: i64 = 1
-        if o.utf8 {
-            let st: gnuregex.MbState = gnuregex.MbState {}
+        if o.set != gnuregex.BYTES {
+            let st: gnuregex.MbState = gnuregex.MbState.of(o.set)
             n = gnuregex.next_char(s, i, s.len - i, mut st, mut wc)
         } else { wc = s[i].to_u32() }
         if n == -1 {
@@ -344,9 +344,14 @@ priv fn add_cased(o: Options, mut to: std.bytes.Bytes, s: [u8], how: u8) {
         let first: bool = (kind & MODIFIERS) != 0
         let up: bool = if first { (kind & UPPERCASE_FIRST) != 0 } else { (kind & UPPERCASE) != 0 }
         kind &= 3u8
-        if o.utf8 {
+        if o.set != gnuregex.BYTES {
             let buf: [u8; 6] = [0u8; 6]
             let size: u64 = gnuregex.put_char(if up { gnuregex.to_upper(wc) } else { gnuregex.to_lower(wc) }, mut buf)
+            if size == 0 {
+                // The set lacks the other case. GNU sed writes what `wctob` answers then, which is -1, or with
+                // longer characters ends with an abort. Here those stay as they are.
+                if gnuregex.is_wide(o.set) { size = gnuregex.put_char(wc, mut buf) } else { buf[0] = 255u8; size = 1 }
+            }
             to.push_bytes(buf[0u64..size])
         } else if wc < 128 { to.push_byte((if up { gnuregex.to_upper(wc) } else { gnuregex.to_lower(wc) }).to_u8()) }
         // In C no byte past ASCII is a character, and GNU sed writes what `wctob` answers then, which is -1.
@@ -492,7 +497,7 @@ priv fn run_program(mut r: Run, command: [u8], shown: bool) needs { host.HostSys
 /// `y`.
 priv fn translate(mut r: Run, c: u64) {
     let n: u64 = r.p.commands[c].pairs.len()
-    if !r.o.utf8 {
+    if !gnuregex.is_wide(r.o.set) {
         let map: [u8; 256] = [0u8; 256]
         for i in 0u64..256u64 { map[i] = i.to_u8() }
         for i in 0u64..n / 2 { map[r.p.commands[c].pairs[2 * i].byte(0u64).to_u64()] = r.p.commands[c].pairs[2 * i + 1].byte(0u64) }
@@ -500,7 +505,7 @@ priv fn translate(mut r: Run, c: u64) {
         return
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(r.line.buf.len())
-    let st: gnuregex.MbState = gnuregex.MbState {}
+    let st: gnuregex.MbState = gnuregex.MbState.of(r.o.set)
     let s: [u8] = r.line.view_of()
     let i: u64 = 0
     while i < s.len {

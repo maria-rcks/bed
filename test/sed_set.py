@@ -13,6 +13,10 @@ def same(what, x, y):
 own = locale.setlocale(locale.LC_ALL)
 try: locale.setlocale(locale.LC_ALL, "en_US.UTF-8"); ENGLISH = ("en_US.UTF-8",)
 except locale.Error: ENGLISH = (); print("note: en_US.UTF-8 isn't installed, so it is left out")
+OLD_SETS = []
+for name, signs in (("ja_JP.SJIS", b"\x95\\ \x83[ \x83] \x89\x80 \xb1 \x82\x60 \x82\x81 a \xff"), ("ja_JP.eucJP", b"\xa4\xa2 \xa2\xa4 \x8f\xb0\xa1 \xa3\xc1 \xa3\xe1 a \xff"), ("zh_TW.BIG5", b"\xa5\\ \xae{ \xa4@ a \xff"), ("el_GR.ISO-8859-7", b"\xd3 \xf3 \xf2 a \xff")):
+    try: locale.setlocale(locale.LC_ALL, name); OLD_SETS.append((name, signs.split(b" ")))
+    except locale.Error: print(f"note: {name} isn't installed, so it is left out")
 locale.setlocale(locale.LC_ALL, own)
 SIGNS = [b"a", b"b", b"c", "\u00e9".encode(), b"\xff", b"\xc3", b"\xf8\x88\x80\x80\x80", b"\xed\xa0\x80"]
 lines = [b"".join(t) for k in range(7) for t in itertools.product(SIGNS[:4] if k > 5 else SIGNS[:6] if k > 4 else SIGNS, repeat=k)]
@@ -109,4 +113,11 @@ for join in ("H;x;", "H;$!d;x;", "G;", "h;G;", "x;G;", "N;", "$!N;", "H;g;", "H;
 open("g", "w").write("".join(f"line {i} of text\n" for i in range(100000)) + "caf\u00e9\n")
 for s in ("s/\\w/X/", "s/some/S/", "s/\\(t.*\\)/<\\1>/"):
     for k in (64, 128, 512): same((s, "stack", k), *(((p.returncode, p.stdout, p.stderr) for p in (subprocess.run(["sed", s, "g"], executable=b, capture_output=True, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_STACK, (k << 10, k << 10))) for b in (OLD, NEW)))))
+# Sets from before Unicode, in which the second byte of a letter can be a sign and a bracket must not take half of one.
+for name, signs in OLD_SETS:
+    with open("f", "wb") as f: f.write(b"\n".join(b"".join(t) for k in range(4) for t in itertools.product(signs, repeat=k)) + b"\n")
+    for c in signs:
+        for s in (b"s/" + c + b"/<&>/g", b"s/[" + c + b"]/<&>/g", b"s/[^" + c + b"]/-/g", b"/^.." + c + b"$/Id", b"y/" + c + b"/Q/", b"s|" + c + b"\\w*|\\U&\\E.\\L&|", b"s/a/" + c + b"/2"):
+            if c.endswith(b"\\") and len(c) == 1: continue
+            same((s, name), run(OLD, [s, "f"], name), run(NEW, [s, "f"], name))
 print("fixed cases", n, "different", bad); sys.exit(bad > 0)

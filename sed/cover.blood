@@ -30,6 +30,60 @@ priv fn char_mode() -> CharMode needs { std.sys.Env } {
     .Bytes
 }
 
+/// How `whole` reads the text: by bytes, as UTF-8, or in the set that the locale's name ends with.
+priv fn char_set() -> u8 needs { std.sys.Env } {
+    let mode: CharMode = char_mode()
+    if !(mode is .Unknown) { return if mode is .Utf8 { gnuregex.UTF8 } else { gnuregex.BYTES } }
+    let name: str = ""
+    for k in ["LC_ALL", "LC_CTYPE", "LANG"] { if name.len() == 0u64 { name = std.sys.Env.var(k) ?? "" } }
+    let plain: str = ""
+    for p in name.split("@") { plain = p.lower().replace("-", "").replace("_", ""); break }
+    let set: str = plain
+    for p in plain.split(".") { set = p }
+    match set {
+        "sjis" | "shiftjis" => gnuregex.SJIS,
+        "cp932" | "windows31j" | "ms932" => gnuregex.CP932,
+        "eucjp" | "ujis" | "jajp" => gnuregex.EUC_JP,
+        "euckr" | "kokr" => gnuregex.EUC_KR,
+        "cp949" | "uhc" => gnuregex.CP949,
+        "gb2312" | "euccn" | "zhcn" | "zhsg" => gnuregex.GB2312,
+        "gbk" | "cp936" => gnuregex.GBK,
+        "gb18030" => gnuregex.GB18030,
+        "big5" | "zhtw" => gnuregex.BIG5,
+        "big5hkscs" | "zhhk" => gnuregex.BIG5_HKSCS,
+        "euctw" => gnuregex.EUC_TW,
+        "iso88591" | "88591" | "latin1" => gnuregex.ISO_8859_1,
+        "iso88592" | "88592" | "latin2" => gnuregex.ISO_8859_2,
+        "iso88593" | "88593" | "latin3" => gnuregex.ISO_8859_3,
+        "iso88594" | "88594" | "latin4" => gnuregex.ISO_8859_4,
+        "iso88595" | "88595" => gnuregex.ISO_8859_5,
+        "iso88596" | "88596" => gnuregex.ISO_8859_6,
+        "iso88597" | "88597" => gnuregex.ISO_8859_7,
+        "iso88598" | "88598" => gnuregex.ISO_8859_8,
+        "iso88599" | "88599" | "latin5" => gnuregex.ISO_8859_9,
+        "iso885910" | "885910" | "latin6" => gnuregex.ISO_8859_10,
+        "iso885913" | "885913" | "latin7" => gnuregex.ISO_8859_13,
+        "iso885914" | "885914" | "latin8" => gnuregex.ISO_8859_14,
+        "iso885915" | "885915" | "latin9" => gnuregex.ISO_8859_15,
+        "iso885916" | "885916" | "latin10" => gnuregex.ISO_8859_16,
+        "koi8r" => gnuregex.KOI8_R,
+        "koi8u" => gnuregex.KOI8_U,
+        "koi8t" => gnuregex.KOI8_T,
+        "cp1250" | "windows1250" => gnuregex.CP1250,
+        "cp1251" | "windows1251" => gnuregex.CP1251,
+        "cp1252" | "windows1252" => gnuregex.CP1252,
+        "cp1253" | "windows1253" => gnuregex.CP1253,
+        "cp1254" | "windows1254" => gnuregex.CP1254,
+        "cp1256" | "windows1256" => gnuregex.CP1256,
+        "cp1257" | "windows1257" => gnuregex.CP1257,
+        "tis620" => gnuregex.TIS_620,
+        "georgianps" => gnuregex.GEORGIAN_PS,
+        "pt154" => gnuregex.PT154,
+        "rk1048" => gnuregex.RK1048,
+        _ => gnuregex.BYTES,
+    }
+}
+
 /// Whether bytes and characters could give `pat` different matches on text that isn't ASCII.
 /// `.`, `[^x]` and white space are exact; the word and letter classes only know ASCII.
 priv fn pattern_reads_chars(pat: [u8], icase: bool) -> bool {

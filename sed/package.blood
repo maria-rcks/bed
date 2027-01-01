@@ -5,6 +5,7 @@ Package {
     entry: "sed.main"
     deps: [
         Dep { name: "host", allow_ffi: true }
+        Dep { name: "gnuregex" }
         Dep { name: "whole", allow_ffi: true }
         Dep { name: "regex", source: .Blood, caps: [] }
     ]

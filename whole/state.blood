@@ -26,7 +26,8 @@ pub struct Options {
     posix: Posix = .Extended
     /// The length of a line of `l`.
     wrap: i64 = 70
-    utf8: bool = false
+    /// How bytes make up characters, as `gnuregex` numbers it.
+    set: u8 = 0
     /// `POSIXLY_CORRECT` is set, whatever `--posix` made of it.
     strict_env: bool = false
 }

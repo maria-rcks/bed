@@ -28,13 +28,15 @@ An edit with `-i` writes a new file beside the old one and renames it. With `-i.
 ## Where it differs from GNU sed
 
 - Messages are in English, whatever the language set.
-- bed knows two kinds of locale. One whose name ends in `.UTF-8` reads UTF-8, and every other one reads bytes, as C does. In both, ranges such as `[a-z]` go by character number. GNU sed sorts some letters by the rules of the language in locales such as en_US.UTF-8, and reads bytes when the named locale isn't installed.
+- bed takes the character set from the end of the locale's name and never looks whether that locale is installed. GNU sed reads bytes when it isn't. `.UTF-8` is UTF-8. The older sets are Shift-JIS, CP932, EUC-JP, EUC-KR, CP949, GB2312, GBK, GB18030, Big5, Big5-HKSCS, EUC-TW, ISO-8859-1 to -16, KOI8-R, -U and -T, CP1250 to CP1257 without CP1255, TIS-620, GEORGIAN-PS, PT154 and RK1048. `ja_JP`, `ko_KR`, `zh_CN`, `zh_SG`, `zh_TW` and `zh_HK` alone mean the set they have in glibc. Every other name means bytes, as in C.
+- Ranges such as `[a-z]` go by character number. GNU sed sorts some letters by the rules of the language in locales such as en_US.UTF-8.
+- In the older sets of East Asia, GNU sed ends with an abort when `\U` or `\L` meets a letter whose other case the set doesn't have. bed leaves the letter as it is. Where CP932 or Big5 has the same character twice, GNU sed doesn't find the second one, and bed does. GB18030's characters of four bytes all count as letters without case.
 - `--version` answers as Debian's GNU sed 4.9 does, because scripts look for that.
 
-Where GNU sed 4.9 has a mistake that changes its output, bed has it too. In the C locale, for example, `\U` and `\L` turn each byte past ASCII into byte 255.
+Where GNU sed 4.9 has a mistake that changes its output, bed has it too. In the C locale, for example, `\U` and `\L` turn each byte past ASCII into byte 255, and in a set of single bytes each letter whose other case it doesn't have.
 
 ## Tests
 
 `test/run.sh` compares both programs on random scripts and text, on broken scripts, on edits that are killed or run out of space, and on streams that change over half way.
 
-Of the 68 tests in GNU sed's own suite, 52 ran in the last setup and bed passed all of them, as GNU sed did. The other 16 need locales or rights that weren't there. `test/gnu_suite.sh` fetches the suite and runs it.
+Of the 68 tests in GNU sed's own suite, 64 ran on January 1, 2027, with the locales they ask for, and bed passed all of them, as GNU sed did. Both skip the other four. `test/gnu_suite.sh` fetches the suite and runs it.
