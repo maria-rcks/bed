@@ -1,5 +1,5 @@
 /// `sed` answers the calls it is certain about, fast. `whole` is all of GNU sed, with the patterns of `gnuregex`.
 Workspace {
     members: ["host", "gnuregex", "whole", "sed"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
 }
